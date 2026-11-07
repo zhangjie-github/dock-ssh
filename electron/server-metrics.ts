@@ -27,11 +27,30 @@ printf '\\n__DOCKSSH_METRICS_V1_PROCESSES__\\n'
 if dockssh_processes=$(ps -e -o pid= -o uid= -o rss= -o comm= 2>/dev/null) &&
    dockssh_processes=$(printf '%s\\n' "$dockssh_processes" | sort -k3,3nr -k1,1n 2>/dev/null); then
   if printf '%s\\n' "$dockssh_processes" | awk '
+    function identity(pid, name, statpath, statline, tail, fields, statname, readok) {
+      if (pid !~ /^[1-9][0-9]*$/ || length(pid) > 10 || pid + 0 > 2147483647 ||
+          name == "" || name ~ /[[:cntrl:]]/) return
+      statpath = "/proc/" pid "/stat"
+      readok = (getline statline < statpath)
+      close(statpath)
+      if (readok != 1 || index(statline, pid " (") != 1) return
+      tail = statline
+      sub(/^.*\\) /, "", tail)
+      if (tail == statline || split(tail, fields, /[ \\t]+/) < 20 ||
+          fields[1] !~ /^[A-Za-z]$/ || fields[20] !~ /^[0-9]+$/ || length(fields[20]) > 20) return
+      statname = substr(statline, length(pid) + 3, length(statline) - length(tail) - length(pid) - 4)
+      if (statname == name) printf "I\\t%s\\t%s\\n", pid, fields[20]
+    }
     NF {
       count++
       if (count <= 2000) {
         if (length($0) > 384) shortened++
         printf "P\\t%s\\n", substr($0, 1, 384)
+        if (length($0) <= 384) {
+          process_name = $0
+          sub(/^[ \\t]*[^ \\t]+[ \\t]+[^ \\t]+[ \\t]+[^ \\t]+[ \\t]+/, "", process_name)
+          identity($1, process_name)
+        }
       }
     }
     END { printf "COUNT\\t%d\\nLONG\\t%d\\n", count, shortened }
@@ -88,29 +107,46 @@ function processMemory(data: string | undefined, totalMemory: number | undefined
   const totalCount = safeInteger(counts[0].slice(6)), longCount = safeInteger(shortened[0].slice(5));
   if (totalCount === null || longCount === null) return null;
   const records = lines.filter(line => line.startsWith('P\t'));
+  const identities = lines.filter(line => line.startsWith('I\t'));
+  const identityMap = new Map<number, string | null>();
+  let invalidIdentity = 0;
+  for (const line of identities) {
+    const match = /^I\t([1-9][0-9]{0,9})\t([0-9]{1,20})$/.exec(line);
+    const candidatePid = safeInteger(line.split('\t')[1], 0x7fffffff);
+    if (!match || candidatePid === null || candidatePid === 0 || identityMap.has(candidatePid)) {
+      invalidIdentity++;
+      // An invalid or duplicate token cannot restore a previously rejected identity.
+      if (candidatePid !== null) identityMap.set(candidatePid, null);
+    } else identityMap.set(candidatePid, match[2]);
+  }
   const metadataLines = statuses.length + counts.length + shortened.length;
   const warnings: string[] = [];
-  if (records.length !== Math.min(totalCount, PROCESS_MEMORY_LIMIT) || lines.length !== records.length + metadataLines) warnings.push('部分进程记录缺失或格式无效，列表可能不完整。');
+  if (records.length !== Math.min(totalCount, PROCESS_MEMORY_LIMIT) || lines.length !== records.length + identities.length + metadataLines) warnings.push('部分进程记录缺失或格式无效，列表可能不完整。');
   const items: ProcessMemoryMetric[] = [];
   const pids = new Set<number>();
+  const duplicatePids = new Set<number>();
   let invalid = 0, unknown = 0;
   for (const line of records) {
     const match = /^P\t\s*(\S+)\s+(\S+)\s+(\S+)(?:[ \t]+(.*))?$/.exec(line);
     if (!match) { invalid++; continue; }
     const pid = safeInteger(match[1], 0x7fffffff);
-    if (pid === null || pid === 0 || pids.has(pid)) { invalid++; continue; }
+    if (pid === null || pid === 0 || pids.has(pid)) { if (pid !== null && pids.has(pid)) duplicatePids.add(pid); invalid++; continue; }
     const uid = safeInteger(match[2], 0xffffffff);
     const rss = safeInteger(match[3], Math.floor(Number.MAX_SAFE_INTEGER / 1024));
     const residentBytes = rss === null ? null : rss * 1024;
     const name = (match[4] ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, '�').trim().slice(0, 384);
     if (uid === null || residentBytes === null || !name) unknown++;
     pids.add(pid);
-    items.push({ pid, uid, name: name || '（未知）', residentBytes,
+    const rawName = match[4] ?? '';
+    const identity = rawName === name && name.length > 0 ? identityMap.get(pid) ?? null : null;
+    items.push({ pid, uid, name: name || '（未知）', residentBytes, identity,
       memoryPercent: residentBytes !== null && totalMemory !== undefined && Number.isSafeInteger(totalMemory) && totalMemory > 0 ? residentBytes / totalMemory * 100 : null });
   }
+  for (const item of items) if (duplicatePids.has(item.pid)) item.identity = null;
   items.sort((a, b) => (b.residentBytes ?? -1) - (a.residentBytes ?? -1) || a.pid - b.pid);
   const truncated = totalCount > PROCESS_MEMORY_LIMIT || items.length > PROCESS_MEMORY_LIMIT;
   if (invalid) warnings.push(`${invalid} 条进程记录无效或重复，未展示这些记录。`);
+  if (invalidIdentity) warnings.push('部分进程身份信息无效，无法对这些进程执行结束操作。');
   if (unknown) warnings.push(`${unknown} 个进程存在无法读取的字段，以 — 或未知显示。`);
   if (longCount) warnings.push(`${longCount} 个进程名称过长，已截短显示。`);
   if (truncated) warnings.push(`最多展示内存占用最高的 ${PROCESS_MEMORY_LIMIT} 个进程。`);

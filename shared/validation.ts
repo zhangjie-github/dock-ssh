@@ -94,6 +94,7 @@ const schemas: Record<CommandName, z.ZodTypeAny> = {
   'session.auth': z.object({ challengeId: id, answers: z.array(secret).max(32) }).strip(),
   'session.logging': session.extend({ enabled: z.boolean() }),
   'metrics.sample': session,
+  'process.terminate': session.extend({ pid: z.number().int().min(2).max(0x7fffffff), identity: z.string().regex(/^\d{1,20}$/, '进程身份无效'), requestId: id }),
   'files.list': file,
   'files.properties': file,
   'files.size': file.extend({ requestId: id }),

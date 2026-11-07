@@ -75,4 +75,24 @@ describe('process memory snapshots', () => {
     expect(() => sample('x'.repeat(METRICS_MAX_BYTES))).toThrow('大小');
     expect(parseMetricsSample('__DOCKSSH_METRICS_V1_PLATFORM__\nDarwin\n__DOCKSSH_METRICS_V1_END__\n', 'session').metrics.processes).toBeNull();
   });
+
+  it('accepts exact start-tick identities without treating identity lines as missing records', () => {
+    const metrics = sample(records(['12 1000 10 worker', '13 1000 20 other']) + '\nI\t12\t18446744073709551615');
+    expect(metrics.processes?.items.find(item => item.pid === 12)?.identity).toBe('18446744073709551615');
+    expect(metrics.processes?.items.find(item => item.pid === 13)?.identity).toBeNull();
+    expect(metrics.processes?.warnings).toEqual([]);
+  });
+
+  it('discards malformed, repeated and ambiguous identities instead of binding a different process', () => {
+    for (const token of ['abc', '1;kill', '-1', '1.5', '1'.repeat(21), '123\textra']) {
+      const snapshot = sample(records(['12 1000 10 worker']) + '\nI\t12\t' + token).processes!;
+      expect(snapshot.items[0].identity).toBeNull();
+      expect(snapshot.warnings.join(' ')).toContain('身份');
+    }
+    const repeated = sample(records(['12 1000 10 worker']) + '\nI\t12\t1\nI\t12\t2\nI\t12\t3').processes!;
+    expect(repeated.items[0].identity).toBeNull();
+    expect(sample(records(['12 1000 10 worker', '12 1000 10 replacement']) + '\nI\t12\t99').processes!.items[0].identity).toBeNull();
+    expect(sample(records(['12 1000 10 bad\u001bname']) + '\nI\t12\t99').processes!.items[0].identity).toBeNull();
+    expect(sample(records(['12 1000 10 ' + 'x'.repeat(500)]) + '\nI\t12\t99').processes!.items[0].identity).toBeNull();
+  });
 });

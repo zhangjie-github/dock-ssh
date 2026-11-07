@@ -1,5 +1,6 @@
-import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { METRICS_COMMAND, METRICS_MAX_BYTES, PROCESS_MEMORY_LIMIT, parseMetricsSample } from '../electron/server-metrics';
@@ -18,8 +19,8 @@ df() { printf '/dev/test 1000 500 500 50%% /\\n'; }
 `;
 
 describe.skipIf(!shell)('fixed metrics shell script', () => {
-  const run = (setup: string) => {
-    const result = spawnSync(shell!, [], { input: base + setup + '\n' + script, encoding: 'utf8', timeout: 10000, windowsHide: true, maxBuffer: 2 * METRICS_MAX_BYTES });
+  const run = (setup: string, scriptToRun = script, extraEnv: Record<string, string> = {}) => {
+    const result = spawnSync(shell!, [], { input: base + setup + '\n' + scriptToRun, encoding: 'utf8', timeout: 10000, windowsHide: true, maxBuffer: 2 * METRICS_MAX_BYTES, env: { ...process.env, ...extraEnv } });
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(0);
     return { output: result.stdout, metrics: parseMetricsSample(result.stdout, 'script-session').metrics };
@@ -56,5 +57,38 @@ describe.skipIf(!shell)('fixed metrics shell script', () => {
     expect(metrics.processes?.items).toHaveLength(2);
     expect(metrics.processes?.items[1].name).toBe('__DOCKSSH_METRICS_V1_END__');
     expect(metrics.processes?.warnings.join(' ')).toContain('截短');
+  });
+
+  it('reads identity from the matching proc record and ignores replaced, unreadable or malformed records', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dockssh-stat-'));
+    const stat = (pid: number, name: string, identity: string) => `${pid} (${name}) S ${Array(18).fill('0').join(' ')} ${identity} 0 0\n`;
+    const files: Record<string, string> = {
+      '11': stat(11, 'worker', '18446744073709551615'),
+      '12': stat(12, 'a)b worker', '12345'),
+      '13': stat(13, 'replacement', '555'),
+      '14': stat(999, 'wrongpid', '444'),
+      '15': stat(15, 'badtime', 'not-digits'),
+      '16': stat(16, 'line\nbreak', '666'),
+      '17': '17 (truncated) S 0 0\n',
+      '19': stat(19, 'bad\u001bname', '777'),
+    };
+    try {
+      for (const [pid, contents] of Object.entries(files)) {
+        mkdirSync(join(root, pid));
+        writeFileSync(join(root, pid, 'stat'), contents);
+      }
+      const testScript = script.replace('statpath = "/proc/" pid "/stat"', 'statpath = ENVIRON["DOCKSSH_TEST_PROC"] "/" pid "/stat"');
+      expect(testScript).not.toBe(script);
+      const { metrics } = run(`ps() { printf '%s\\n' '11 0 100 worker' '12 0 90 a)b worker' '13 0 80 original' '14 0 70 wrongpid' '15 0 60 badtime' '16 0 50 line?break' '17 0 40 truncated' '18 0 30 missing'; printf '19 0 20 bad\\033name\\n'; }`, testScript, { DOCKSSH_TEST_PROC: root.replaceAll('\\', '/') });
+      const items = metrics.processes!.items;
+      expect(items).toHaveLength(9);
+      expect(items.find(item => item.pid === 11)?.identity).toBe('18446744073709551615');
+      expect(items.find(item => item.pid === 12)?.identity).toBe('12345');
+      expect(items.filter(item => item.pid > 12).every(item => item.identity === null)).toBe(true);
+      expect(metrics.processes?.warnings.join(' ')).not.toContain('不完整');
+    } finally {
+      if (dirname(resolve(root)) !== resolve(tmpdir()) || !basename(root).startsWith('dockssh-stat-')) throw new Error('Unsafe test cleanup path');
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

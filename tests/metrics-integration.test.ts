@@ -48,7 +48,7 @@ describe('server metrics over a real SSH exec channel', () => {
     expect(first.processes).toMatchObject({ totalCount: 18, truncated: false, warnings: [] });
     expect(first.processes?.items).toHaveLength(18);
     expect(first.processes?.items.slice(0, 5).map(process => process.pid)).toEqual([101, 202, 303, 401, 402]);
-    expect(first.processes?.items[0]).toEqual({ pid: 101, uid: 26, name: 'postgres', residentBytes: 512 * 1024 ** 2, memoryPercent: 6.25 });
+    expect(first.processes?.items[0]).toEqual({ pid: 101, uid: 26, name: 'postgres', residentBytes: 512 * 1024 ** 2, memoryPercent: 6.25, identity: '100101' });
     expect(first.processes?.items.find(process => process.pid === 303)?.name).toBe('中文服务 worker');
     expect(first.processes?.items.at(-1)).toMatchObject({ pid: 2, residentBytes: 0, memoryPercent: 0 });
     expect(fixture.execCommands[0]).toContain('/proc/stat');

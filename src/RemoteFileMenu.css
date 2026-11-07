@@ -7,3 +7,5 @@
 .remote-file-menu-separator { height: 1px; margin: 5px 6px; background: var(--border); }
 .remote-file-menu > button.remote-file-menu-danger, .remote-file-menu > button.remote-file-menu-danger > svg { color: var(--red); }
 .remote-file-menu > button.remote-file-menu-danger:hover, .remote-file-menu > button.remote-file-menu-danger:focus-visible { background: color-mix(in srgb, var(--red) 11%, transparent); }
+.remote-file-menu > button[aria-disabled=true], .remote-file-menu > button[aria-disabled=true] > svg { color: var(--subtle); cursor: not-allowed; }
+.remote-file-menu > button[aria-disabled=true]:hover, .remote-file-menu > button[aria-disabled=true]:focus-visible { background: var(--hover); }

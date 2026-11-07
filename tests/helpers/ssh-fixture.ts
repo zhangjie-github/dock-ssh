@@ -13,11 +13,13 @@ const parsedKey: ParsedKey = parsed;
 export const fixtureFingerprint = `SHA256:${createHash('sha256').update(parsed.getPublicSSH()).digest('base64').replace(/=+$/, '')}`;
 
 type MetricsMode = 'ok' | 'reject' | 'hang' | 'overflow' | 'unsupported' | 'partial' | 'processes-error';
+type ProcessTerminationMode = 'signalled' | 'exited' | 'changed' | 'denied' | 'unavailable' | 'unsupported' | 'reject' | 'hang' | 'overflow';
 export interface SSHFixtureOptions {
   keyboardAuth?: boolean; rejectSftp?: boolean; keyAuth?: boolean;
   metrics?: boolean; metricsMode?: MetricsMode;
   sftpPageSize?: number; sftpDenyPaths?: string[]; sftpHangPaths?: string[];
   sftpAttributes?: Record<string, Partial<Attributes>>; sftpReadlinkDenyPaths?: string[];
+  processRows?: string; processTerminationMode?: ProcessTerminationMode; processTerminationDelayMs?: number;
 }
 
 // Deliberately unsorted ps fields: PID, numeric UID, RSS in KiB, executable name.
@@ -31,9 +33,10 @@ export const fixtureProcessRows = [
   ...Array.from({ length: 12 }, (_, index) => `${500 + index} 1000 ${1024 * (index + 1)} helper-${index + 1}`),
   '2 0 0 kthreadd',
 ].join('\n');
+export const fixtureProcessIdentity = (pid: number) => String(100000 + pid);
 
 /** Deterministic proc snapshots: five remote seconds, 40% CPU, 2 MB/s RX per step. */
-export function fixtureMetricsOutput(sample: number, mode: MetricsMode = 'ok'): string {
+export function fixtureMetricsOutput(sample: number, mode: MetricsMode = 'ok', processRows = fixtureProcessRows): string {
   const section = (name: string, body = '') => `__DOCKSSH_METRICS_V1_${name}__\n${body}\n`;
   if (mode === 'unsupported') return section('PLATFORM', 'Darwin') + section('END');
   const cpu = `cpu  ${1000 + sample * 120} 0 ${500 + sample * 80} ${3500 + sample * 300} 0 0 0 0 300 0\ncpu0 500 0 250 1750 0 0 0 0 150 0\ncpu1 500 0 250 1750 0 0 0 0 150 0`;
@@ -42,7 +45,10 @@ export function fixtureMetricsOutput(sample: number, mode: MetricsMode = 'ok'): 
   const route = 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0';
   const disk = 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 104857600 41943040 62914560 40% /\n/dev/sdb1 209715200 41943040 167772160 20% /data';
   const processes = mode === 'processes-error' ? 'STATUS\terror'
-    : fixtureProcessRows.split('\n').map(line => `P\t${line}`).join('\n') + '\nCOUNT\t18\nLONG\t0\nSTATUS\tok';
+    : processRows.split('\n').filter(Boolean).flatMap(line => {
+      const pid = Number(line.trim().split(/\s+/)[0]);
+      return [`P\t${line}`, `I\t${pid}\t${fixtureProcessIdentity(pid)}`];
+    }).join('\n') + `\nCOUNT\t${processRows.split('\n').filter(Boolean).length}\nLONG\t0\nSTATUS\tok`;
   return section('PLATFORM', 'Linux') + section('UPTIME', `${10000 + sample * 5}.00 5000.00`)
     + section('CPU', mode === 'partial' ? '' : cpu)
     + section('MEMORY', mode === 'partial' ? '' : memory)
@@ -56,12 +62,17 @@ export async function createSSHFixture(options: SSHFixtureOptions = {}) {
   const clients = new Set<Connection>();
   const remoteServers = new Map<number, net.Server>();
   const sockets = new Set<net.Socket>();
-  let authenticated = 0, metricsRequests = 0, sessionRequests = 0;
+  let authenticated = 0, metricsRequests = 0, sessionRequests = 0, connectionCount = 0;
   const terminalInputs: string[] = [], execCommands: string[] = [];
+  const processTerminations: { connectionId: number; pid: number; identity: string; command: string }[] = [];
+  const terminationChannels = new Set<ServerChannel>();
   const metricsChannels = new Set<ServerChannel>();
   const sftpChannels = new Set<SFTPWrapper>();
   const track = (socket: net.Socket) => { sockets.add(socket); socket.on('error', () => {}); socket.on('close', () => sockets.delete(socket)); return socket; };
   const server = new Server({ hostKeys: [keys.private] }, client => {
+    const connectionId = ++connectionCount;
+    const terminatedPids = new Set<number>();
+    const processRows = () => (options.processRows ?? fixtureProcessRows).split('\n').filter(line => line && !terminatedPids.has(Number(line.trim().split(/\s+/)[0]))).join('\n');
     clients.add(client); client.on('error', () => {}); client.on('close', () => clients.delete(client));
     client.on('authentication', ctx => {
       if (ctx.username !== 'tester') return ctx.reject();
@@ -89,6 +100,34 @@ export async function createSSHFixture(options: SSHFixtureOptions = {}) {
       });
       session.on('exec', (acceptExec, rejectExec, info) => {
         execCommands.push(info.command);
+        if (info.command.includes('__DOCKSSH_TERMINATE_V1__')) {
+          // This server models protocol outcomes only; it never sends an OS signal.
+          const pid = Number(/dockssh_pid=(\d+)/.exec(info.command)?.[1]);
+          const identity = /dockssh_identity=(\d+)/.exec(info.command)?.[1] ?? '';
+          if (!options.metrics || !Number.isInteger(pid) || !identity) { rejectExec(); return; }
+          processTerminations.push({ connectionId, pid, identity, command: info.command });
+          const mode = options.processTerminationMode ?? 'signalled';
+          if (mode === 'reject') { rejectExec(); return; }
+          const channel = acceptExec();
+          terminationChannels.add(channel);
+          channel.on('error', () => {});
+          channel.resume();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          channel.once('close', () => { if (timer) clearTimeout(timer); terminationChannels.delete(channel); });
+          if (mode === 'hang') return;
+          if (mode === 'overflow') { channel.end(Buffer.alloc(1024 * 1024 + 1, 65)); return; }
+          const reply = () => {
+            const exists = processRows().split('\n').some(line => Number(line.trim().split(/\s+/)[0]) === pid);
+            const status = !exists ? 'exited' : identity !== fixtureProcessIdentity(pid) ? 'changed' : mode;
+            if (status === 'signalled' || status === 'exited') terminatedPids.add(pid);
+            channel.write(`__DOCKSSH_TERMINATE_V1__\t${pid}\t${identity}\t${status}\n`);
+            channel.exit(0);
+            channel.end();
+          };
+          if (options.processTerminationDelayMs) timer = setTimeout(reply, options.processTerminationDelayMs);
+          else reply();
+          return;
+        }
         if (!options.metrics) { rejectExec(); return; }
         metricsRequests++;
         const mode = options.metricsMode ?? 'ok';
@@ -101,7 +140,7 @@ export async function createSSHFixture(options: SSHFixtureOptions = {}) {
         channel.resume();
         if (mode === 'hang') return;
         if (mode === 'overflow') { channel.end(Buffer.alloc(1024 * 1024 + 1, 65)); return; }
-        channel.write(fixtureMetricsOutput(metricsRequests, mode));
+        channel.write(fixtureMetricsOutput(metricsRequests, mode, processRows()));
         channel.exit(0);
         channel.end();
       });
@@ -142,6 +181,8 @@ export async function createSSHFixture(options: SSHFixtureOptions = {}) {
     get metricsRequests() { return metricsRequests; },
     get sessionRequests() { return sessionRequests; },
     get activeMetricChannels() { return metricsChannels.size; },
+    get activeTerminationChannels() { return terminationChannels.size; },
+    get processTerminations() { return processTerminations.map(request => ({ ...request })); },
     get activeSftpChannels() { return sftpChannels.size; },
     get terminalInputs() { return [...terminalInputs]; },
     get execCommands() { return [...execCommands]; },

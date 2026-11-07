@@ -9,20 +9,24 @@ export interface RemoteFileMenuItem {
   onSelect: () => void;
   separatorBefore?: boolean;
   danger?: boolean;
+  disabled?: boolean;
+  title?: string;
 }
 
-export function RemoteFileMenu({ x, y, anchor, items, onDismiss }: {
+export function RemoteFileMenu({ x, y, anchor, items, onDismiss, ariaLabel = '远程文件操作' }: {
   x: number;
   y: number;
   anchor: HTMLElement;
   items: RemoteFileMenuItem[];
   onDismiss: () => void;
+  ariaLabel?: string;
 }) {
   const menu = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({ left: x, top: y });
   useLayoutEffect(() => {
     const bounds = menu.current!.getBoundingClientRect();
     setPosition({ left: Math.max(8, Math.min(x, window.innerWidth - bounds.width - 8)), top: Math.max(8, Math.min(y, window.innerHeight - bounds.height - 8)) });
+    // aria-disabled items stay focusable so keyboard users can read why an action is unavailable.
     menu.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true });
   }, [x, y]);
   useEffect(() => {
@@ -65,10 +69,11 @@ export function RemoteFileMenu({ x, y, anchor, items, onDismiss }: {
       window.removeEventListener('blur', dismiss);
     };
   }, [onDismiss, anchor]);
-  return createPortal(<div ref={menu} role="menu" aria-label="远程文件操作" className="remote-file-menu" style={position} onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}>
+  return createPortal(<div ref={menu} role="menu" aria-label={ariaLabel} className="remote-file-menu" style={position} onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}>
     {items.map(item => <Fragment key={item.id}>
       {item.separatorBefore && <div className="remote-file-menu-separator" role="separator" />}
-      <button type="button" role="menuitem" tabIndex={-1} className={item.danger ? 'remote-file-menu-danger' : undefined} onClick={() => {
+      <button type="button" role="menuitem" tabIndex={-1} aria-disabled={item.disabled || undefined} title={item.title} className={item.danger ? 'remote-file-menu-danger' : undefined} onClick={() => {
+        if (item.disabled) return;
         if (anchor.isConnected) anchor.focus({ preventScroll: true });
         onDismiss();
         item.onSelect();

@@ -5,6 +5,13 @@ import type { CommandName } from '../shared/types';
 const minimumProfile = { name: '应用服务器', host: 'example.test', username: 'dev' };
 
 describe('IPC validation', () => {
+  it('only permits one identified non-system process and a deduplicated termination request', () => {
+    const args = { sessionId: 'session-1', pid: 202, identity: '100202', requestId: 'terminate-1' };
+    expect(validateCommand('process.terminate', { ...args, signal: 'KILL', command: 'ignored' })).toEqual(args);
+    for (const pid of [-1, 0, 1, 2.5, 0x80000000, '202']) expect(() => validateCommand('process.terminate', { ...args, pid })).toThrow();
+    for (const identity of ['', '1;kill 1', '1\n', '1'.repeat(21), null]) expect(() => validateCommand('process.terminate', { ...args, identity })).toThrow();
+    expect(() => validateCommand('process.terminate', { ...args, requestId: '' })).toThrow();
+  });
   it('limits remote property reads to a session and literal path', () => {
     const request = { sessionId: 'session-1', path: "/tmp/name ' $(test)" };
     expect(validateCommand('files.properties', { ...request, followLinks: true, command: 'ignored' })).toEqual(request);

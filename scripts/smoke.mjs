@@ -13,8 +13,9 @@ await mkdir(output, { recursive: true });
 const userData = await mkdtemp(join(output, 'smoke-data-'));
 const fixturePath = join(output, 'ssh-fixture.cjs');
 await build({ entryPoints: [join(root, 'tests/helpers/ssh-fixture.ts')], outfile: fixturePath, bundle: true, platform: 'node', format: 'cjs', external: ['ssh2'] });
-const { createSSHFixture } = await import(pathToFileURL(fixturePath).href);
-const fixture = await createSSHFixture({ metrics: true });
+const { createSSHFixture, fixtureProcessRows } = await import(pathToFileURL(fixturePath).href);
+const fixtureOptions = { metrics: true };
+const fixture = await createSSHFixture(fixtureOptions);
 const helloContent = 'DockSSH SFTP smoke test\n中文文件内容\n';
 await writeFile(join(fixture.directory, 'hello.txt'), helloContent);
 const measuredFiles = [
@@ -353,6 +354,75 @@ try {
   assert.equal(await processPanel.getAttribute('data-session-id'), secondSessionId);
   assert.equal(await processFilter.inputValue(), '', 'Another session must not inherit a process filter');
   assert.equal(await processLimit.inputValue(), '10');
+
+  // The SSH fixture only models termination responses; no host OS PID receives a signal.
+  const processMenu = page.getByRole('menu', { name: '进程操作', exact: true });
+  const terminationDialog = page.getByRole('dialog', { name: '结束进程', exact: true });
+  const terminationRow = processPanel.locator('[data-process-pid="202"]');
+  await terminationRow.click({ button: 'right' });
+  await processMenu.waitFor();
+  assert.equal(await processMenu.getByRole('menuitem', { name: '结束进程', exact: true }).isDisabled(), false);
+  await page.screenshot({ path: join(output, 'process-terminate-menu.png') });
+  await page.keyboard.press('Escape');
+  await processMenu.waitFor({ state: 'hidden' });
+  assert.equal(await terminationRow.evaluate(element => element === document.activeElement), true);
+  await page.keyboard.press('Shift+F10');
+  await processMenu.getByRole('menuitem', { name: '结束进程', exact: true }).click();
+  await terminationDialog.waitFor();
+  assert.equal(await terminationDialog.locator('[data-terminate-field="name"]').innerText(), 'python worker');
+  assert.equal(await terminationDialog.locator('[data-terminate-field="pid"]').innerText(), '202');
+  assert.match(await terminationDialog.locator('[data-terminate-field="server"]').innerText(), /本机集成测试.*127\.0\.0\.1/);
+  assert.equal(await terminationDialog.getByRole('button', { name: '取消', exact: true }).evaluate(element => element === document.activeElement), true);
+  await terminationDialog.screenshot({ path: join(output, 'process-terminate-dark.png') });
+  await terminationDialog.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(fixture.processTerminations.length, 0, 'Cancelling must never send a termination request');
+
+  // Background sampling may rename and reorder rows while a confirmation is open.
+  await terminationRow.click({ button: 'right' });
+  await processMenu.getByRole('menuitem', { name: '结束进程', exact: true }).click();
+  fixtureOptions.processRows = fixtureProcessRows.replace('202 1000 262144 python worker', '202 1000 786432 renamed worker');
+  await page.waitForTimeout(1100); // Let the one-second monitoring cache expire.
+  await monitor.getByRole('button', { name: '刷新服务器状态', exact: true }).evaluate(button => button.click());
+  await page.waitForFunction(() => document.querySelector('[data-process-pid="202"] .process-name')?.textContent === 'renamed worker');
+  assert.equal(await terminationDialog.locator('[data-terminate-field="name"]').innerText(), 'python worker');
+  assert.equal(await terminationDialog.locator('[data-terminate-field="pid"]').innerText(), '202');
+  await terminationDialog.getByRole('button', { name: '取消', exact: true }).click();
+  fixtureOptions.processRows = fixtureProcessRows;
+  await page.waitForTimeout(1100);
+  await monitor.getByRole('button', { name: '刷新服务器状态', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('[data-process-pid="202"] .process-name')?.textContent === 'python worker');
+  assert.equal(fixture.processTerminations.length, 0);
+
+  await monitor.getByRole('button', { name: '暂停服务器监控', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('.server-metrics')?.getAttribute('data-monitor-state') === 'paused');
+  const beforeTerminationMetrics = fixture.metricsRequests;
+  const beforeTerminationInput = fixture.terminalInputs.join('');
+  fixtureOptions.processTerminationMode = 'denied';
+  await terminationRow.click({ button: 'right' });
+  await processMenu.getByRole('menuitem', { name: '结束进程', exact: true }).click();
+  await terminationDialog.getByRole('button', { name: '结束进程', exact: true }).click();
+  await terminationDialog.getByRole('alert').waitFor();
+  assert.match(await terminationDialog.getByRole('alert').innerText(), /权限/);
+  assert.equal(fixture.processTerminations.length, 1);
+  fixtureOptions.processTerminationMode = 'signalled';
+  fixtureOptions.processTerminationDelayMs = 250;
+  await terminationDialog.getByRole('button', { name: '结束进程', exact: true }).evaluate(button => { button.click(); button.click(); });
+  assert.equal(await terminationDialog.getByRole('button', { name: '取消', exact: true }).isDisabled(), true);
+  await terminationDialog.waitFor({ state: 'hidden' });
+  assert.equal(fixture.processTerminations.length, 2, 'A synchronous double click must send only one explicit retry');
+  assert.ok(fixture.processTerminations.every(request => request.connectionId === 2 && request.pid === 202 && request.identity === '100202'), 'Termination must stay on the selected PID and SSH session');
+  assert.equal(fixture.terminalInputs.join(''), beforeTerminationInput, 'Termination must not type commands into the interactive shell');
+  assert.equal(await monitor.getAttribute('data-monitor-state'), 'paused');
+  assert.equal(fixture.metricsRequests, beforeTerminationMetrics, 'Ending a process must not resume paused monitoring');
+  assert.match(await processPanel.locator('.process-action-notice').innerText(), /已发送结束请求.*202/);
+  assert.equal(await terminationRow.count(), 1, 'A paused panel retains its old snapshot until monitoring resumes');
+  fixtureOptions.processTerminationDelayMs = 0;
+  await monitor.getByRole('button', { name: '恢复服务器监控', exact: true }).click();
+  await terminationRow.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => document.querySelector('.server-metrics')?.getAttribute('data-monitor-state') === 'ready');
+  await processLimit.selectOption('all');
+  assert.equal(await processRows.count(), 17);
+  await processLimit.selectOption('10');
   await monitor.getByRole('button', { name: '收起进程内存', exact: true }).click();
 
   // Enter-directory prepares one safely quoted command; it must not type or broadcast it.
@@ -429,6 +499,11 @@ try {
   await monitor.getByRole('button', { name: '展开进程内存', exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll('[data-process-pid]').length === 10);
   await page.screenshot({ path: join(output, 'process-memory-light.png') });
+  await processPanel.locator('[data-process-pid="101"]').click({ button: 'right' });
+  await processMenu.getByRole('menuitem', { name: '结束进程', exact: true }).click();
+  await terminationDialog.screenshot({ path: join(output, 'process-terminate-light.png') });
+  await terminationDialog.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(fixture.processTerminations.length, 2);
   await monitor.getByRole('button', { name: '收起进程内存', exact: true }).click();
   await requestClose();
   await closeDialog.waitFor();
@@ -452,7 +527,7 @@ try {
   await page.screenshot({ path: join(output, 'monitor-narrow.png') });
   await monitor.getByRole('button', { name: '展开进程内存', exact: true }).click();
   await processLimit.selectOption('all');
-  assert.equal(await processRows.count(), 18);
+  assert.equal(await processRows.count(), 17);
   assert.equal(await processPanel.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, 'Process memory must fit the narrow monitor panel');
   assert.ok((await page.locator('.terminal-deck').boundingBox()).height >= 80, 'Expanding processes must leave room for the terminal');
   await processRows.last().scrollIntoViewIfNeeded();
@@ -528,7 +603,7 @@ try {
     closeDialog.getByRole('button', { name: '关闭应用', exact: true }).click(),
   ]);
   desktop = undefined;
-  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, file/directory/background menus, clipboard boundary stub, fresh properties, recursive sizes, menu transfers/rename/permissions/delete, safe per-session directory command, process memory ranking/filtering/pause/session isolation, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence, themed close confirmation and shutdown.`);
+  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, file/directory/background menus, clipboard boundary stub, fresh properties, recursive sizes, menu transfers/rename/permissions/delete, safe per-session directory command, process memory ranking/filtering/pause/session isolation, confirmed process termination with permission failure/retry/session binding and no real host signals, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence, themed close confirmation and shutdown.`);
 } catch (error) {
   if (desktop) { const page = await desktop.firstWindow().catch(() => null); if (page) { await page.screenshot({ path: join(output, 'smoke-failure.png') }).catch(() => {}); console.error(await page.locator('body').innerText().catch(() => 'No renderer text')); } }
   await desktop?.evaluate(({ app }) => app.exit(1)).catch(() => {});
