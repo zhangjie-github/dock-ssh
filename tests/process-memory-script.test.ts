@@ -61,7 +61,12 @@ describe.skipIf(!shell)('fixed metrics shell script', () => {
 
   it('reads identity from the matching proc record and ignores replaced, unreadable or malformed records', () => {
     const root = mkdtempSync(join(tmpdir(), 'dockssh-stat-'));
-    const stat = (pid: number, name: string, identity: string) => `${pid} (${name}) S ${Array(18).fill('0').join(' ')} ${identity} 0 0\n`;
+    const stat = (pid: number, name: string, identity: string, user = '18446744073709551000', system = '100') => {
+      const tail = ['S', ...Array<string>(18).fill('0'), identity, '0', '0'];
+      tail[11] = user; tail[12] = system;
+      tail[13] = '999999'; tail[14] = '888888'; // Child ticks must not enter process CPU.
+      return `${pid} (${name}) ${tail.join(' ')}\n`;
+    };
     const files: Record<string, string> = {
       '11': stat(11, 'worker', '18446744073709551615'),
       '12': stat(12, 'a)b worker', '12345'),
@@ -71,6 +76,7 @@ describe.skipIf(!shell)('fixed metrics shell script', () => {
       '16': stat(16, 'line\nbreak', '666'),
       '17': '17 (truncated) S 0 0\n',
       '19': stat(19, 'bad\u001bname', '777'),
+      '20': stat(20, 'badcpu', '888', 'invalid'),
     };
     try {
       for (const [pid, contents] of Object.entries(files)) {
@@ -79,12 +85,15 @@ describe.skipIf(!shell)('fixed metrics shell script', () => {
       }
       const testScript = script.replace('statpath = "/proc/" pid "/stat"', 'statpath = ENVIRON["DOCKSSH_TEST_PROC"] "/" pid "/stat"');
       expect(testScript).not.toBe(script);
-      const { metrics } = run(`ps() { printf '%s\\n' '11 0 100 worker' '12 0 90 a)b worker' '13 0 80 original' '14 0 70 wrongpid' '15 0 60 badtime' '16 0 50 line?break' '17 0 40 truncated' '18 0 30 missing'; printf '19 0 20 bad\\033name\\n'; }`, testScript, { DOCKSSH_TEST_PROC: root.replaceAll('\\', '/') });
+      const { metrics, output } = run(`ps() { printf '%s\\n' '11 0 100 worker' '12 0 90 a)b worker' '13 0 80 original' '14 0 70 wrongpid' '15 0 60 badtime' '16 0 50 line?break' '17 0 40 truncated' '18 0 30 missing' '20 0 10 badcpu'; printf '19 0 20 bad\\033name\\n'; }`, testScript, { DOCKSSH_TEST_PROC: root.replaceAll('\\', '/') });
       const items = metrics.processes!.items;
-      expect(items).toHaveLength(9);
+      expect(items).toHaveLength(10);
       expect(items.find(item => item.pid === 11)?.identity).toBe('18446744073709551615');
       expect(items.find(item => item.pid === 12)?.identity).toBe('12345');
-      expect(items.filter(item => item.pid > 12).every(item => item.identity === null)).toBe(true);
+      expect(items.filter(item => item.pid > 12 && item.pid < 20).every(item => item.identity === null)).toBe(true);
+      expect(items.find(item => item.pid === 20)?.identity).toBe('888');
+      expect(output.split('\n').filter(line => line.startsWith('C\t'))).toEqual(['C\t11\t18446744073709551000\t100', 'C\t12\t18446744073709551000\t100']);
+      expect(items.every(item => item.cpuPercent === null)).toBe(true);
       expect(metrics.processes?.warnings.join(' ')).not.toContain('不完整');
     } finally {
       if (dirname(resolve(root)) !== resolve(tmpdir()) || !basename(root).startsWith('dockssh-stat-')) throw new Error('Unsafe test cleanup path');

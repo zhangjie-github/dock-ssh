@@ -39,7 +39,11 @@ if dockssh_processes=$(ps -e -o pid= -o uid= -o rss= -o comm= 2>/dev/null) &&
       if (tail == statline || split(tail, fields, /[ \\t]+/) < 20 ||
           fields[1] !~ /^[A-Za-z]$/ || fields[20] !~ /^[0-9]+$/ || length(fields[20]) > 20) return
       statname = substr(statline, length(pid) + 3, length(statline) - length(tail) - length(pid) - 4)
-      if (statname == name) printf "I\\t%s\\t%s\\n", pid, fields[20]
+      if (statname != name) return
+      printf "I\\t%s\\t%s\\n", pid, fields[20]
+      if (fields[12] ~ /^[0-9]+$/ && length(fields[12]) <= 30 &&
+          fields[13] ~ /^[0-9]+$/ && length(fields[13]) <= 30)
+        printf "C\\t%s\\t%s\\t%s\\n", pid, fields[12], fields[13]
     }
     NF {
       count++
@@ -74,10 +78,12 @@ export const METRICS_CACHE_MS = 1000;
 export const PROCESS_MEMORY_LIMIT = 2000;
 
 export interface MetricsBaseline {
+  sessionId: string;
   uptime: number | null;
   cpu: bigint[] | null;
   cores: number | null;
   network: Map<string, { received: bigint; transmitted: bigint }>;
+  processes: Map<number, { identity: string; user: bigint; system: bigint }>;
 }
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
@@ -97,7 +103,7 @@ function safeInteger(value: string | undefined, maximum = Number.MAX_SAFE_INTEGE
 }
 
 /** Every record is prefixed, so process names cannot become metrics section markers. */
-function processMemory(data: string | undefined, totalMemory: number | undefined): ProcessMemorySnapshot | null {
+function processMemory(data: string | undefined, totalMemory: number | undefined, baseline: MetricsBaseline, previous: MetricsBaseline | undefined, cpuTotalDelta: bigint | null): ProcessMemorySnapshot | null {
   if (data === undefined) return null;
   const lines = data.split(/\r?\n/);
   const statuses = lines.filter(line => line.startsWith('STATUS\t'));
@@ -108,6 +114,17 @@ function processMemory(data: string | undefined, totalMemory: number | undefined
   if (totalCount === null || longCount === null) return null;
   const records = lines.filter(line => line.startsWith('P\t'));
   const identities = lines.filter(line => line.startsWith('I\t'));
+  const cpuRecords = lines.filter(line => line.startsWith('C\t'));
+  const cpuMap = new Map<number, { user: bigint; system: bigint } | null>();
+  let invalidCpu = 0;
+  for (const line of cpuRecords) {
+    const match = /^C\t([1-9][0-9]{0,9})\t([0-9]{1,30})\t([0-9]{1,30})$/.exec(line);
+    const pid = safeInteger(line.split('\t')[1], 0x7fffffff);
+    if (!match || pid === null || pid === 0 || cpuMap.has(pid)) {
+      invalidCpu++;
+      if (pid !== null) cpuMap.set(pid, null);
+    } else cpuMap.set(pid, { user: BigInt(match[2]), system: BigInt(match[3]) });
+  }
   const identityMap = new Map<number, string | null>();
   let invalidIdentity = 0;
   for (const line of identities) {
@@ -121,7 +138,7 @@ function processMemory(data: string | undefined, totalMemory: number | undefined
   }
   const metadataLines = statuses.length + counts.length + shortened.length;
   const warnings: string[] = [];
-  if (records.length !== Math.min(totalCount, PROCESS_MEMORY_LIMIT) || lines.length !== records.length + identities.length + metadataLines) warnings.push('部分进程记录缺失或格式无效，列表可能不完整。');
+  if (records.length !== Math.min(totalCount, PROCESS_MEMORY_LIMIT) || lines.length !== records.length + identities.length + cpuRecords.length + metadataLines) warnings.push('部分进程记录缺失或格式无效，列表可能不完整。');
   const items: ProcessMemoryMetric[] = [];
   const pids = new Set<number>();
   const duplicatePids = new Set<number>();
@@ -139,7 +156,7 @@ function processMemory(data: string | undefined, totalMemory: number | undefined
     pids.add(pid);
     const rawName = match[4] ?? '';
     const identity = rawName === name && name.length > 0 ? identityMap.get(pid) ?? null : null;
-    items.push({ pid, uid, name: name || '（未知）', residentBytes, identity,
+    items.push({ pid, uid, name: name || '（未知）', residentBytes, identity, cpuPercent: null,
       memoryPercent: residentBytes !== null && totalMemory !== undefined && Number.isSafeInteger(totalMemory) && totalMemory > 0 ? residentBytes / totalMemory * 100 : null });
   }
   for (const item of items) if (duplicatePids.has(item.pid)) item.identity = null;
@@ -147,10 +164,24 @@ function processMemory(data: string | undefined, totalMemory: number | undefined
   const truncated = totalCount > PROCESS_MEMORY_LIMIT || items.length > PROCESS_MEMORY_LIMIT;
   if (invalid) warnings.push(`${invalid} 条进程记录无效或重复，未展示这些记录。`);
   if (invalidIdentity) warnings.push('部分进程身份信息无效，无法对这些进程执行结束操作。');
+  if (invalidCpu) warnings.push('部分进程 CPU 计数无效，相关占用率暂不可用。');
   if (unknown) warnings.push(`${unknown} 个进程存在无法读取的字段，以 — 或未知显示。`);
   if (longCount) warnings.push(`${longCount} 个进程名称过长，已截短显示。`);
   if (truncated) warnings.push(`最多展示内存占用最高的 ${PROCESS_MEMORY_LIMIT} 个进程。`);
-  return { items: items.slice(0, PROCESS_MEMORY_LIMIT), totalCount, truncated, warnings };
+  const retained = items.slice(0, PROCESS_MEMORY_LIMIT);
+  for (const item of retained) {
+    const current = cpuMap.get(item.pid);
+    if (!item.identity || !current) continue;
+    baseline.processes.set(item.pid, { identity: item.identity, ...current });
+    const before = previous?.processes.get(item.pid);
+    if (cpuTotalDelta === null || !baseline.cores || !before || before.identity !== item.identity ||
+        current.user < before.user || current.system < before.system) continue;
+    // Normalize aggregate ticks to one logical CPU = 100%, as in top's Irix mode.
+    // Do not count cutime/cstime or guest ticks a second time.
+    const percent = Number(current.user - before.user + current.system - before.system) / Number(cpuTotalDelta) * baseline.cores * 100;
+    if (Number.isFinite(percent) && percent >= 0) item.cpuPercent = percent;
+  }
+  return { items: retained, totalCount, truncated, warnings };
 }
 function sections(output: string): Map<string, string> {
   if (Buffer.byteLength(output, 'utf8') > METRICS_MAX_BYTES) throw new Error('服务器监控输出超过大小限制。');
@@ -168,11 +199,12 @@ function sections(output: string): Map<string, string> {
 
 /** Parse procfs and POSIX df output; counter state never crosses a session boundary. */
 export function parseMetricsSample(output: string, sessionId: string, previous?: MetricsBaseline, sampledAt = Date.now()): { metrics: ServerMetrics; baseline: MetricsBaseline } {
+  if (previous?.sessionId !== sessionId) previous = undefined;
   const data = sections(output);
   const platform = (data.get('PLATFORM') ?? '').split(/\r?\n/)[0].slice(0, 128);
   if (!platform) throw new Error('无法识别服务器操作系统。');
   const metrics: ServerMetrics = { sessionId, sampledAt, status: platform === 'Linux' ? 'ok' : 'unsupported', platform, cpuPercent: null, cpuCores: null, loadAverage: null, uptimeSeconds: null, memory: null, swap: null, disks: [], interfaces: [], defaultInterface: null, processes: null, warnings: [] };
-  const baseline: MetricsBaseline = { uptime: null, cpu: null, cores: null, network: new Map() };
+  const baseline: MetricsBaseline = { sessionId, uptime: null, cpu: null, cores: null, network: new Map(), processes: new Map() };
   if (platform !== 'Linux') return { metrics, baseline };
 
   baseline.uptime = unsigned(data.get('UPTIME')?.split(/\s+/)[0]);
@@ -190,11 +222,15 @@ export function parseMetricsSample(output: string, sessionId: string, previous?:
   const cores = cpuLines.filter(line => /^cpu\d+\s/.test(line)).length;
   baseline.cores = metrics.cpuCores = cores > 0 ? cores : null;
   if (!baseline.cpu) metrics.warnings.push('无法读取 CPU 计数。');
+  let cpuTotalDelta: bigint | null = null;
   if (validInterval && baseline.cpu && previous?.cpu && baseline.cores === previous.cores && baseline.cpu.every((v, i) => v >= previous.cpu![i])) {
     const delta = baseline.cpu.map((v, i) => v - previous.cpu![i]);
     const total = delta.reduce((sum, value) => sum + value, 0n);
     const idle = delta[3] + delta[4];
-    if (total > 0n && idle <= total) metrics.cpuPercent = clamp(Number(total - idle) / Number(total) * 100, 0, 100);
+    if (total > 0n && idle <= total) {
+      cpuTotalDelta = total;
+      metrics.cpuPercent = clamp(Number(total - idle) / Number(total) * 100, 0, 100);
+    }
   }
 
   const memory = new Map<string, number>();
@@ -203,7 +239,7 @@ export function parseMetricsSample(output: string, sessionId: string, previous?:
     if (match) { const value = Number(match[2]) * 1024; if (Number.isFinite(value)) memory.set(match[1], value); }
   }
   const total = memory.get('MemTotal');
-  metrics.processes = processMemory(data.get('PROCESSES'), total);
+  metrics.processes = processMemory(data.get('PROCESSES'), total, baseline, previous, cpuTotalDelta);
   if (metrics.processes === null) metrics.warnings.push('无法读取进程内存；服务器可能缺少兼容的 ps / sort / awk 命令，或当前账号无权读取。');
   let available = memory.get('MemAvailable');
   if (available === undefined && memory.has('MemFree')) {

@@ -60,7 +60,7 @@ try {
   const monitor = page.getByRole('region', { name: '服务器状态', exact: true });
   await monitor.waitFor();
   assert.equal(await monitor.getAttribute('data-session-id'), sessionId);
-  await page.waitForFunction(() => document.querySelector('[aria-label="CPU使用率"]')?.getAttribute('aria-valuenow') === '40', undefined, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelector('[aria-label="CPU使用率"]')?.getAttribute('aria-valuenow') === '80', undefined, { timeout: 15000 });
   assert.equal(await monitor.getByRole('meter', { name: '内存使用率' }).getAttribute('aria-valuenow'), '37.5');
   assert.equal(await monitor.getByRole('meter', { name: '磁盘使用率' }).getAttribute('aria-valuenow'), '40');
   assert.equal(await monitor.getByLabel('监控网卡').inputValue(), 'eth0');
@@ -73,6 +73,10 @@ try {
   const processRows = processPanel.locator('[data-process-pid]');
   const processFilter = processPanel.getByLabel('筛选进程', { exact: true });
   const processLimit = processPanel.getByLabel('显示进程数量', { exact: true });
+  const cpuSort = processPanel.getByRole('button', { name: '按 CPU 占用排序', exact: true });
+  const memorySort = processPanel.getByRole('button', { name: '按驻留内存排序', exact: true });
+  const cpuHeader = cpuSort.locator('..');
+  const memoryHeader = memorySort.locator('..');
   await page.waitForFunction(() => document.querySelectorAll('[data-process-pid]').length === 10);
   assert.equal(await processPanel.getAttribute('data-session-id'), sessionId);
   assert.equal(await processRows.first().getAttribute('data-process-pid'), '101');
@@ -94,6 +98,36 @@ try {
   await processFilter.fill('');
   assert.equal(await processRows.count(), 18);
   await page.screenshot({ path: join(output, 'process-memory-dark.png') });
+  assert.equal(await processPanel.locator('[data-process-pid="500"] [data-cpu-percent]').innerText(), '120.0%');
+  assert.equal(await processPanel.locator('[data-process-pid="303"] [data-cpu-percent]').innerText(), '0.0%');
+  assert.equal(await processPanel.locator('[data-process-pid="503"] [data-cpu-percent]').count(), 0, 'Unknown CPU must not be presented as zero');
+  await processLimit.selectOption('10');
+  await cpuSort.click();
+  assert.equal(await cpuHeader.getAttribute('aria-sort'), 'descending');
+  assert.equal(await memoryHeader.getAttribute('aria-sort'), null);
+  assert.equal(await processRows.first().getAttribute('data-process-pid'), '500', 'CPU sorting must run before the top-ten limit, including low-memory CPU-heavy processes');
+  await processLimit.selectOption('all');
+  const descendingPids = await processRows.evaluateAll(rows => rows.map(row => Number(row.dataset.processPid)));
+  assert.deepEqual(descendingPids.slice(0, 5), [500, 202, 101, 401, 402]);
+  assert.equal(descendingPids.at(-1), 503, 'Unknown CPU belongs at the end of descending order');
+  await processFilter.fill('helper');
+  assert.equal(await processRows.first().getAttribute('data-process-pid'), '500');
+  assert.equal(await processRows.count(), 12, 'Filtering must preserve the selected CPU ordering');
+  await processFilter.fill('');
+  await cpuSort.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await cpuHeader.getAttribute('aria-sort'), 'ascending');
+  assert.equal(await processRows.first().getAttribute('data-process-pid'), '2');
+  assert.equal(await processRows.last().getAttribute('data-process-pid'), '503', 'Unknown CPU belongs at the end of ascending order too');
+  await memorySort.click();
+  assert.equal(await memoryHeader.getAttribute('aria-sort'), 'descending');
+  assert.equal(await processRows.first().getAttribute('data-process-pid'), '101');
+  await memorySort.click();
+  assert.equal(await memoryHeader.getAttribute('aria-sort'), 'ascending');
+  assert.equal(await processRows.first().getAttribute('data-process-pid'), '2');
+  await cpuSort.click();
+  assert.equal(await cpuHeader.getAttribute('aria-sort'), 'descending');
+  await page.screenshot({ path: join(output, 'process-cpu-dark.png') });
   await monitor.getByRole('button', { name: '暂停服务器监控', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('.server-metrics')?.getAttribute('data-monitor-state') === 'paused');
   const pausedRequests = fixture.metricsRequests;
@@ -103,8 +137,12 @@ try {
   assert.equal(fixture.metricsRequests, pausedRequests, 'Paused monitoring must not issue more exec requests');
   assert.deepEqual(await processRows.allTextContents(), pausedProcessRows, 'Paused process memory must retain its previous snapshot');
   assert.equal(await processPanel.getAttribute('data-sampled-at'), pausedProcessSample);
+  assert.equal(await cpuHeader.getAttribute('aria-sort'), 'descending');
   await monitor.getByRole('button', { name: '恢复服务器监控', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('.server-metrics')?.getAttribute('data-monitor-state') === 'ready');
+  assert.equal(await cpuHeader.getAttribute('aria-sort'), 'descending', 'CPU ordering must survive a new metrics sample');
+  assert.equal(await processRows.first().getAttribute('data-process-pid'), '500');
+  await memorySort.click();
   await processFilter.fill('postgres');
   await monitor.getByRole('button', { name: '收起进程内存', exact: true }).click();
   await processPanel.waitFor({ state: 'hidden' });
@@ -347,13 +385,14 @@ try {
   await page.waitForFunction(() => new Set(window.__smokeEvents.filter(e => e.type === 'session-state' && e.status === 'connected').map(e => e.sessionId)).size >= 2, { timeout: 20000 });
   const secondSessionId = await page.evaluate(() => window.__smokeEvents.filter(e => e.type === 'session-state' && e.status === 'connected').at(-1).sessionId);
   assert.equal(await monitor.getAttribute('data-session-id'), secondSessionId);
-  await page.waitForFunction(() => document.querySelector('[aria-label="CPU使用率"]')?.getAttribute('aria-valuenow') === '40', undefined, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelector('[aria-label="CPU使用率"]')?.getAttribute('aria-valuenow') === '80', undefined, { timeout: 15000 });
   assert.equal(await processPanel.count(), 0, 'A new session starts with a collapsed process list');
   await monitor.getByRole('button', { name: '展开进程内存', exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll('[data-process-pid]').length === 10);
   assert.equal(await processPanel.getAttribute('data-session-id'), secondSessionId);
   assert.equal(await processFilter.inputValue(), '', 'Another session must not inherit a process filter');
   assert.equal(await processLimit.inputValue(), '10');
+  assert.equal(await memoryHeader.getAttribute('aria-sort'), 'descending', 'A new session starts with default memory ordering');
 
   // The SSH fixture only models termination responses; no host OS PID receives a signal.
   const processMenu = page.getByRole('menu', { name: '进程操作', exact: true });
@@ -499,6 +538,10 @@ try {
   await monitor.getByRole('button', { name: '展开进程内存', exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll('[data-process-pid]').length === 10);
   await page.screenshot({ path: join(output, 'process-memory-light.png') });
+  await cpuSort.click();
+  assert.equal(await cpuHeader.getAttribute('aria-sort'), 'descending');
+  await page.screenshot({ path: join(output, 'process-cpu-light.png') });
+  await memorySort.click();
   await processPanel.locator('[data-process-pid="101"]').click({ button: 'right' });
   await processMenu.getByRole('menuitem', { name: '结束进程', exact: true }).click();
   await terminationDialog.screenshot({ path: join(output, 'process-terminate-light.png') });
@@ -533,6 +576,10 @@ try {
   await processRows.last().scrollIntoViewIfNeeded();
   assert.equal(await processRows.last().isVisible(), true);
   await page.screenshot({ path: join(output, 'process-memory-narrow.png') });
+  await cpuSort.click();
+  await processPanel.locator('.process-memory-table-wrap').evaluate(element => { element.scrollTop = 0; });
+  assert.equal(await processPanel.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, 'CPU and memory columns must stay within the narrow scroll container');
+  await page.screenshot({ path: join(output, 'process-cpu-narrow.png') });
   await monitor.getByRole('button', { name: '收起进程内存', exact: true }).click();
   const narrowViewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   // Position the real context-menu event at the lower viewport edge to exercise clamping.

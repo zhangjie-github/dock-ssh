@@ -48,7 +48,8 @@ describe('server metrics over a real SSH exec channel', () => {
     expect(first.processes).toMatchObject({ totalCount: 18, truncated: false, warnings: [] });
     expect(first.processes?.items).toHaveLength(18);
     expect(first.processes?.items.slice(0, 5).map(process => process.pid)).toEqual([101, 202, 303, 401, 402]);
-    expect(first.processes?.items[0]).toEqual({ pid: 101, uid: 26, name: 'postgres', residentBytes: 512 * 1024 ** 2, memoryPercent: 6.25, identity: '100101' });
+    expect(first.processes?.items[0]).toEqual({ pid: 101, uid: 26, name: 'postgres', residentBytes: 512 * 1024 ** 2, memoryPercent: 6.25, identity: '100101', cpuPercent: null });
+    expect(first.processes?.items.every(process => process.cpuPercent === null)).toBe(true);
     expect(first.processes?.items.find(process => process.pid === 303)?.name).toBe('中文服务 worker');
     expect(first.processes?.items.at(-1)).toMatchObject({ pid: 2, residentBytes: 0, memoryPercent: 0 });
     expect(fixture.execCommands[0]).toContain('/proc/stat');
@@ -58,7 +59,11 @@ describe('server metrics over a real SSH exec channel', () => {
 
     await delay(1100);
     const second = await sample();
-    expect(second.cpuPercent).toBeCloseTo(40, 5);
+    expect(second.cpuPercent).toBeCloseTo(80, 5);
+    expect(second.processes?.items.find(process => process.pid === 500)?.cpuPercent).toBeCloseTo(120, 5);
+    expect(second.processes?.items.find(process => process.pid === 202)?.cpuPercent).toBeCloseTo(20, 5);
+    expect(second.processes?.items.find(process => process.pid === 303)?.cpuPercent).toBe(0);
+    expect(second.processes?.items.find(process => process.pid === 503)?.cpuPercent).toBeNull();
     expect(second.interfaces.find(network => network.name === 'eth0')).toMatchObject({ receiveBytesPerSecond: 2048000, transmitBytesPerSecond: 512000 });
     expect(second.uptimeSeconds! - first.uptimeSeconds!).toBe(5);
     await engine.execute('session.input', { sessionId: 'metrics-session', data: 'metrics-do-not-steal-my-terminal\r' });
@@ -169,6 +174,22 @@ describe('server metrics over a real SSH exec channel', () => {
     await connect('fresh-session');
     const first = await sample('fresh-session');
     expect(first.cpuPercent).toBeNull();
+    expect(first.processes?.items.every(process => process.cpuPercent === null)).toBe(true);
     expect(first.interfaces[0].receiveBytesPerSecond).toBeNull();
+  });
+
+  it('keeps process CPU baselines separate for two simultaneously connected sessions', async () => {
+    const { connect, sample } = await setup();
+    await sample();
+    await delay(METRICS_CACHE_MS + 100);
+    const established = await sample();
+    expect(established.processes?.items.find(process => process.pid === 500)?.cpuPercent).toBeCloseTo(120, 5);
+    await connect('other-session');
+    const fresh = await sample('other-session');
+    expect(fresh.processes?.items.every(process => process.cpuPercent === null)).toBe(true);
+    await delay(METRICS_CACHE_MS + 100);
+    const [first, second] = await Promise.all([sample(), sample('other-session')]);
+    expect(first.processes?.items.find(process => process.pid === 500)?.cpuPercent).toBeCloseTo(120, 5);
+    expect(second.processes?.items.find(process => process.pid === 500)?.cpuPercent).toBeCloseTo(120, 5);
   });
 });

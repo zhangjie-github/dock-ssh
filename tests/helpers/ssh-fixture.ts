@@ -35,11 +35,15 @@ export const fixtureProcessRows = [
 ].join('\n');
 export const fixtureProcessIdentity = (pid: number) => String(100000 + pid);
 
-/** Deterministic proc snapshots: five remote seconds, 40% CPU, 2 MB/s RX per step. */
+// CPU order differs from RSS order; PID 500 uses more than one logical CPU,
+// 401/402 tie, 303 is idle, and 503 models a temporarily unreadable CPU record.
+const processCpuTicksPerStep: Record<number, number> = { 500: 300, 202: 50, 101: 25, 401: 5, 402: 5 };
+
+/** Deterministic proc snapshots: five remote seconds, 80% CPU, 2 MB/s RX per step. */
 export function fixtureMetricsOutput(sample: number, mode: MetricsMode = 'ok', processRows = fixtureProcessRows): string {
   const section = (name: string, body = '') => `__DOCKSSH_METRICS_V1_${name}__\n${body}\n`;
   if (mode === 'unsupported') return section('PLATFORM', 'Darwin') + section('END');
-  const cpu = `cpu  ${1000 + sample * 120} 0 ${500 + sample * 80} ${3500 + sample * 300} 0 0 0 0 300 0\ncpu0 500 0 250 1750 0 0 0 0 150 0\ncpu1 500 0 250 1750 0 0 0 0 150 0`;
+  const cpu = `cpu  ${1000 + sample * 300} 0 ${500 + sample * 100} ${3500 + sample * 100} 0 0 0 0 300 0\ncpu0 500 0 250 1750 0 0 0 0 150 0\ncpu1 500 0 250 1750 0 0 0 0 150 0`;
   const memory = 'MemTotal:        8388608 kB\nMemFree:         2097152 kB\nMemAvailable:    5242880 kB\nBuffers:          262144 kB\nCached:          2097152 kB\nSwapTotal:       2097152 kB\nSwapFree:        1572864 kB';
   const network = `Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo: ${sample * 10000} 0 0 0 0 0 0 0 ${sample * 10000} 0 0 0 0 0 0 0\n  eth0: ${1000000 + sample * 10240000} 100 0 0 0 0 0 0 ${500000 + sample * 2560000} 100 0 0 0 0 0 0\n  eth1: ${100000 + sample * 5000} 10 0 0 0 0 0 0 ${100000 + sample * 10000} 10 0 0 0 0 0 0`;
   const route = 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0';
@@ -47,7 +51,8 @@ export function fixtureMetricsOutput(sample: number, mode: MetricsMode = 'ok', p
   const processes = mode === 'processes-error' ? 'STATUS\terror'
     : processRows.split('\n').filter(Boolean).flatMap(line => {
       const pid = Number(line.trim().split(/\s+/)[0]);
-      return [`P\t${line}`, `I\t${pid}\t${fixtureProcessIdentity(pid)}`];
+      return [`P\t${line}`, `I\t${pid}\t${fixtureProcessIdentity(pid)}`,
+        ...(pid === 503 ? [] : [`C\t${pid}\t${1000 + sample * (processCpuTicksPerStep[pid] ?? 0)}\t200`])];
     }).join('\n') + `\nCOUNT\t${processRows.split('\n').filter(Boolean).length}\nLONG\t0\nSTATUS\tok`;
   return section('PLATFORM', 'Linux') + section('UPTIME', `${10000 + sample * 5}.00 5000.00`)
     + section('CPU', mode === 'partial' ? '' : cpu)

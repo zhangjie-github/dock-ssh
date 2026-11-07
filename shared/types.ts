@@ -32,7 +32,7 @@ export interface TunnelSpec { id?: string; sessionId: string; type: 'local' | 'r
 export interface Tunnel extends TunnelSpec { id: string; status: 'active' | 'closed' | 'error'; error?: string }
 export interface DiskMetric { filesystem: string; mount: string; totalBytes: number; usedBytes: number; availableBytes: number; usedPercent: number }
 export interface NetworkMetric { name: string; receivedBytes: number; transmittedBytes: number; receiveBytesPerSecond: number | null; transmitBytesPerSecond: number | null }
-export interface ProcessMemoryMetric { pid: number; uid: number | null; name: string; residentBytes: number | null; memoryPercent: number | null; identity: string | null }
+export interface ProcessMemoryMetric { pid: number; uid: number | null; name: string; residentBytes: number | null; memoryPercent: number | null; cpuPercent: number | null; identity: string | null }
 export interface ProcessTerminationResult { status: 'signalled' | 'exited' }
 export interface ProcessMemorySnapshot { items: ProcessMemoryMetric[]; totalCount: number; truncated: boolean; warnings: string[] }
 export interface ServerMetrics {
