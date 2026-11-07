@@ -4,6 +4,7 @@ import type { AppEvent, Credentials, Profile, ProfileDraft, SessionStatus, Snaps
 import { DEFAULT_SETTINGS, DEFAULT_WORKSPACE } from '../shared/types';
 import { errorMessage, invoke } from './api';
 import { Dialog } from './Dialog';
+import { CloseAppDialog } from './CloseAppDialog';
 import { FilesPanel, TransferTray } from './FilesPanel';
 import { ProfileDialog } from './ProfileDialog';
 import { blankProfile, parseQuick, inputChunks } from './connectionInput';
@@ -34,6 +35,8 @@ export default function App() {
     const [sessions, setSessions] = useState<Tab[]>([]), [activeId, setActiveId] = useState(''), [peerId, setPeerId] = useState(''), [split, setSplit] = useState<Workspace['split']>('none'), [filesVisible, setFilesVisible] = useState(true), [sidebarVisible, setSidebarVisible] = useState(true);
     const [splitRatio, setSplitRatio] = useState(0.5);
     const [parameterSnippet, setParameterSnippet] = useState<Snippet | null>(null);
+    const [closeRequest, setCloseRequest] = useState<Extract<AppEvent, { type: 'app-close-requested' }> | null>(null);
+    const [visibleChallenge, setVisibleChallenge] = useState<Challenge | undefined>();
     const [search, setSearch] = useState(''), [filter, setFilter] = useState<'all' | 'favorites'>('all'), [quick, setQuick] = useState(''), [collapsed, setCollapsed] = useState<Set<string>>(new Set());
     const [profileEditor, setProfileEditor] = useState<Profile | ProfileDraft | null>(null), [settingsOpen, setSettingsOpen] = useState(false), [snippetsOpen, setSnippetsOpen] = useState(false), [tunnelSession, setTunnelSession] = useState<string | null>(null), [paletteOpen, setPaletteOpen] = useState(false), [paletteSearch, setPaletteSearch] = useState('');
     const [transfers, setTransfers] = useState<Transfer[]>([]), [transfersOpen, setTransfersOpen] = useState(false), [fileRefresh, setFileRefresh] = useState(0);
@@ -59,6 +62,10 @@ export default function App() {
     const refresh = useCallback(async () => { const data = await invoke('bootstrap', undefined); setSnapshot(data); return data; }, []);
     useEffect(() => {
         const unsub = window.dockssh?.subscribe(event => {
+            if (event.type === 'app-close-requested') {
+                setCloseRequest(event);
+                return;
+            }
             if (event.type === 'terminal-data') {
                 pushTerminalData(event.sessionId, event.data);
                 return;
@@ -97,11 +104,15 @@ export default function App() {
             clearTimeout(toastTimer.current); if (workspaceTimer.current)
             clearTimeout(workspaceTimer.current); };
     }, [refresh, notify]);
+    // Keep an existing authentication form mounted beneath the close dialog.
+    // New/next challenges wait until closing is cancelled, so showModal cannot
+    // promote them above the close confirmation or discard partially typed input.
+    useEffect(() => { if (!closeRequest) setVisibleChallenge(challenges[0]); }, [closeRequest, challenges]);
     useEffect(() => { const apply = () => { document.documentElement.dataset.theme = settings.theme === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : settings.theme; }; apply(); const media = matchMedia('(prefers-color-scheme: dark)'); media.addEventListener('change', apply); return () => media.removeEventListener('change', apply); }, [settings.theme]);
     useEffect(() => { if (!snapshot || sessions.length === 0)
         return; if (workspaceTimer.current)
         clearTimeout(workspaceTimer.current); workspaceTimer.current = setTimeout(() => { void invoke('workspace.save', { profileIds: [...new Set(sessions.map(s => s.profileId))], split, filesVisible }).catch(() => { }); }, 500); }, [sessions.map(s => s.profileId).join(','), split, filesVisible]);
-    useEffect(() => { const onKey = (e: KeyboardEvent) => { if (e.ctrlKey && e.code === 'KeyK') {
+    useEffect(() => { const onKey = (e: KeyboardEvent) => { if (closeRequest) return; if (e.ctrlKey && e.code === 'KeyK') {
         e.preventDefault();
         setPaletteOpen(v => !v);
     } if (e.ctrlKey && e.shiftKey && e.code === 'KeyN') {
@@ -110,7 +121,7 @@ export default function App() {
     } if (e.ctrlKey && e.shiftKey && e.code === 'KeyE') {
         e.preventDefault();
         setFilesVisible(v => !v);
-    } }; window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey); }, []);
+    } }; window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey); }, [closeRequest]);
     async function beginConnect(profile: Profile, credentials?: Credentials, askAgain = false): Promise<string | null> { try {
         let auth = credentials;
         if (!auth && ((profile.authType === 'password' && !profile.hasPassword) || askAgain)) {
@@ -190,7 +201,7 @@ export default function App() {
     } }
     const filtered = profiles.filter(p => (filter !== 'favorites' || p.favorite) && `${p.name} ${p.host} ${p.username} ${p.group} ${p.tags.join(' ')}`.toLowerCase().includes(search.toLowerCase()));
     const groups = [...new Set(filtered.map(p => p.group || '未分组'))].sort((a, b) => a.localeCompare(b));
-    const challenge = challenges[0];
+    const challenge = visibleChallenge;
     return <div className={`app-shell ${settings.compact ? 'compact' : ''}`}>
     <header className="app-header"><div className="brand"><span className="brand-icon"><Terminal size={23}/></span><div><strong>DockSSH</strong><span>栈桥 SSH</span></div></div><form className="quick-connect" onSubmit={e => { e.preventDefault(); try {
         setProfileEditor(parseQuick(quick));
@@ -239,6 +250,7 @@ export default function App() {
     {challenge && <ChallengeDialog key={challenge.challengeId} challenge={challenge} onClose={() => setChallenges(list => list.filter(item => item.challengeId !== challenge.challengeId))} onError={notify}/>}
     {paletteOpen && <Dialog title="搜索与操作" onClose={() => { setPaletteOpen(false); setPaletteSearch(''); }}><div className="dialog-body palette"><label className="palette-search"><Search size={19}/><input autoFocus value={paletteSearch} onChange={e => setPaletteSearch(e.target.value)} placeholder="搜索连接名称、主机或操作…"/></label><div className="palette-results"><button onClick={() => { setPaletteOpen(false); setProfileEditor(blankProfile()); }}><Plus size={17}/><span>新建 SSH 连接</span><kbd>Ctrl Shift N</kbd></button><button onClick={() => { setPaletteOpen(false); setSettingsOpen(true); }}><Settings2 size={17}/><span>偏好设置</span></button>{profiles.filter(p => `${p.name} ${p.host}`.toLowerCase().includes(paletteSearch.toLowerCase())).map(p => <button key={p.id} onClick={() => { setPaletteOpen(false); setPaletteSearch(''); void beginConnect(p); }}><Server size={17}/><span>{p.name}<small>{p.username}@{p.host}</small></span><ArrowRight size={15}/></button>)}</div></div></Dialog>}
     {helpOpen && <Dialog title="欢迎使用栈桥 SSH" onClose={() => setHelpOpen(false)}><div className="dialog-body help-content"><p>双击左侧连接建立会话。文件面板跟随当前标签切换，双击目录进入、双击文件下载。</p><dl><dt>新建连接</dt><dd><kbd>Ctrl Shift N</kbd></dd><dt>快速查找</dt><dd><kbd>Ctrl K</kbd></dd><dt>显示 / 隐藏文件面板</dt><dd><kbd>Ctrl Shift E</kbd></dd><dt>搜索终端内容</dt><dd><kbd>Ctrl Shift F</kbd></dd><dt>复制终端选区</dt><dd><kbd>Ctrl Shift C</kbd></dd><dt>粘贴到终端</dt><dd><kbd>Ctrl Shift V</kbd></dd></dl><p className="muted">断线重连会创建新终端，不会重放命令或恢复远程进程。需要任务持续运行时，可在服务器上使用 tmux。会话日志可能包含敏感输出，请妥善保存。</p></div></Dialog>}
+    {closeRequest && <CloseAppDialog key={closeRequest.requestId} request={closeRequest} onCancelled={() => setCloseRequest(current => current?.requestId === closeRequest.requestId ? null : current)} />}
   </div>;
 }
 function CredentialDialog({ profile, onSubmit }: {

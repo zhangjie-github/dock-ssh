@@ -5,6 +5,11 @@ import type { CommandName } from '../shared/types';
 const minimumProfile = { name: '应用服务器', host: 'example.test', username: 'dev' };
 
 describe('IPC validation', () => {
+  it('requires an explicit boolean decision and a valid close request identifier', () => {
+    expect(validateCommand('app.confirmClose', { requestId: 'close-1', confirm: false, force: true })).toEqual({ requestId: 'close-1', confirm: false });
+    expect(() => validateCommand('app.confirmClose', { requestId: '', confirm: true })).toThrow();
+    expect(() => validateCommand('app.confirmClose', { requestId: 'close-1', confirm: 'true' })).toThrow();
+  });
   it('only accepts a session identifier for read-only server monitoring', () => {
     expect(validateCommand('metrics.sample', { sessionId: 'session-1', command: 'untrusted', interval: 0 })).toEqual({ sessionId: 'session-1' });
     expect(() => validateCommand('metrics.sample', { sessionId: '' })).toThrow();

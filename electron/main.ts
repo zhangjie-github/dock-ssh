@@ -14,6 +14,10 @@ let window: BrowserWindow | undefined;
 let store: StateStore;
 let worker: WorkerClient;
 let quitting = false;
+let shutdownFinished = false;
+let rendererUnresponsive = false;
+let fallbackClosePending = false;
+let closeRequest: Extract<AppEvent, { type: 'app-close-requested' }> | undefined;
 const credentials = new Map<string, Credentials>();
 const sessions = new Map<string, { profileId: string; status: SessionStatus }>();
 const transfers = new Map<string, Transfer>();
@@ -36,6 +40,49 @@ function notify(event: AppEvent) {
   }
   if (event.type === 'transfer') transfers.set(event.transfer.id, event.transfer);
   if (window && !window.isDestroyed()) window.webContents.send('dockssh:event', event);
+  if (event.type === 'session-state' || event.type === 'transfer') publishCloseRequest();
+}
+
+function closeCounts() {
+  return {
+    activeConnections: [...sessions.values()].filter(s => ['connecting', 'authenticating', 'connected'].includes(s.status)).length,
+    pendingTransfers: [...transfers.values()].filter(t => t.status === 'running' || t.status === 'queued').length,
+  };
+}
+
+function publishCloseRequest(force = false) {
+  if (!closeRequest || quitting || !window || window.isDestroyed()) return;
+  const counts = closeCounts();
+  if (!force && counts.activeConnections === closeRequest.activeConnections && counts.pendingTransfers === closeRequest.pendingTransfers) return;
+  closeRequest = { ...closeRequest, ...counts };
+  window.webContents.send('dockssh:event', closeRequest);
+}
+
+function finishClosing() {
+  if (quitting) return;
+  quitting = true;
+  closeRequest = undefined;
+  void (async () => {
+    try { await worker.dispose(); }
+    finally {
+      credentials.clear();
+      try { store.close(); }
+      catch { dialog.showErrorBox('配置保存失败', '无法写入本地配置，请检查磁盘空间与目录权限。之前成功保存的配置仍保留。'); }
+      shutdownFinished = true;
+      app.quit();
+    }
+  })().catch(() => app.exit(1));
+}
+
+// Keep a way to quit if the renderer cannot display the themed confirmation.
+async function fallbackClose() {
+  if (fallbackClosePending || quitting || !window || window.isDestroyed()) return;
+  fallbackClosePending = true;
+  try {
+    const counts = closeCounts();
+    const result = await dialog.showMessageBox(window, { type: 'question', title: '关闭 DockSSH', message: `当前有 ${counts.activeConnections} 个活动连接、${counts.pendingTransfers} 个传输任务。`, detail: '界面暂时无法响应。关闭将断开连接并取消未完成传输。', buttons: ['继续使用', '关闭应用'], defaultId: 0, cancelId: 0 });
+    if (result.response === 1) finishClosing();
+  } finally { fallbackClosePending = false; }
 }
 
 async function connect(profileId: string, override?: Credentials) {
@@ -87,6 +134,7 @@ async function importConfiguration(openSSH: boolean) {
 }
 
 async function handle(method: CommandName, args: any): Promise<unknown> {
+  if (quitting) throw new Error('应用正在关闭，请等待连接和传输清理完成。');
   switch (method) {
     case 'bootstrap': return { profiles: store.profiles(), settings: store.settings(), snippets: store.snippets(), workspace: store.workspace(), knownHosts: store.knownHosts(), version: app.getVersion(), secureStorage: safeStorage.isEncryptionAvailable() };
     case 'profile.save': {
@@ -115,6 +163,12 @@ async function handle(method: CommandName, args: any): Promise<unknown> {
       return result.canceled ? null : result.filePaths[0];
     }
     case 'app.openDataFolder': { const error = await shell.openPath(dataDirectory); if (error) throw new Error(error); return; }
+    case 'app.confirmClose': {
+      if (!closeRequest || args.requestId !== closeRequest.requestId) throw new Error('关闭请求已失效，请重新点击窗口关闭按钮。');
+      closeRequest = undefined;
+      if (args.confirm) finishClosing();
+      return;
+    }
     case 'config.export': {
       const result = await dialog.showSaveDialog(window!, { title: '导出连接配置（不含密码与私钥内容）', defaultPath: 'dockssh-config.json', filters: [{ name: 'JSON 配置', extensions: ['json'] }] });
       if (result.canceled || !result.filePath) return false;
@@ -177,6 +231,10 @@ async function boot() {
   window.webContents.on('will-navigate', (event, url) => { if (url !== (developmentURL ?? indexURL)) event.preventDefault(); });
   window.webContents.session.setPermissionRequestHandler((contents, permission, callback) => callback(contents === window?.webContents && permission === 'clipboard-sanitized-write'));
   window.webContents.session.setPermissionCheckHandler((contents, permission) => contents === window?.webContents && permission === 'clipboard-sanitized-write');
+  window.on('unresponsive', () => { rendererUnresponsive = true; });
+  window.on('responsive', () => { rendererUnresponsive = false; });
+  window.webContents.on('render-process-gone', () => { closeRequest = undefined; });
+  window.webContents.on('did-start-loading', () => { closeRequest = undefined; });
   ipcMain.handle('dockssh:command', async (event, method: unknown, raw: unknown) => {
     if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('拒绝未授权的调用');
     const expected = developmentURL ? developmentURL + '/' : indexURL;
@@ -186,24 +244,14 @@ async function boot() {
     catch (error) { const message = error instanceof Error ? error.message : '操作失败'; throw new Error(message.slice(0, 1500)); }
   });
   window.on('close', event => {
-    if (quitting) return;
-    const active = [...sessions.values()].filter(s => ['connecting', 'authenticating', 'connected'].includes(s.status)).length;
-    const pendingTransfers = [...transfers.values()].filter(t => t.status === 'running' || t.status === 'queued').length;
+    if (shutdownFinished) return;
     event.preventDefault();
-    void (async () => {
-      if (active || pendingTransfers) {
-        const result = await dialog.showMessageBox(window!, { type: 'question', title: '关闭 DockSSH', message: `当前有 ${active} 个活动连接、${pendingTransfers} 个传输任务。`, detail: '关闭将断开连接并取消未完成传输。', buttons: ['继续使用', '关闭应用'], defaultId: 0, cancelId: 0 });
-        if (result.response !== 1) return;
-      }
-      quitting = true;
-      try { await worker.dispose(); }
-      finally {
-        credentials.clear();
-        try { store.close(); }
-        catch { dialog.showErrorBox('配置保存失败', '无法写入本地配置，请检查磁盘空间与目录权限。之前成功保存的配置仍保留。'); }
-        app.quit();
-      }
-    })().catch(() => { if (quitting) app.exit(1); });
+    if (quitting || fallbackClosePending) return;
+    const counts = closeCounts();
+    if (!closeRequest && !counts.activeConnections && !counts.pendingTransfers) { finishClosing(); return; }
+    if (window!.webContents.isCrashed() || rendererUnresponsive) { void fallbackClose().catch(() => {}); return; }
+    closeRequest ??= { type: 'app-close-requested', requestId: randomUUID(), ...counts };
+    publishCloseRequest(true);
   });
   await window.loadURL(developmentURL ?? indexURL);
   if (process.env.DOCKSSH_SMOKE) {

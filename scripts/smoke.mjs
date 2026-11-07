@@ -102,11 +102,52 @@ try {
   await divider.evaluate(element => element.blur());
   await page.mouse.move(0, 0);
   await page.screenshot({ path: join(output, 'workspace-dark.png') });
+
+  // Exercise the real native-window close event, not a renderer-only mock.
+  const closeDialog = page.getByRole('dialog', { name: '关闭 DockSSH', exact: true });
+  const requestClose = () => desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+  await requestClose();
+  await closeDialog.waitFor({ timeout: 10000 });
+  const firstCloseRequest = await page.evaluate(() => window.__smokeEvents.filter(event => event.type === 'app-close-requested').at(-1));
+  assert.equal(firstCloseRequest.activeConnections, 2);
+  assert.equal(firstCloseRequest.pendingTransfers, 0);
+  assert.match(await closeDialog.locator('[data-close-count="connections"]').innerText(), /^2\s*个连接$/);
+  assert.match(await closeDialog.locator('[data-close-count="transfers"]').innerText(), /^0\s*个任务$/);
+  assert.equal(await closeDialog.getByRole('button', { name: '继续使用', exact: true }).evaluate(element => element === document.activeElement), true, 'Continuing work must be the default close-dialog action');
+  await requestClose();
+  await requestClose();
+  assert.equal(await closeDialog.count(), 1, 'Repeated window closes must share one confirmation');
+  assert.equal(await page.evaluate(() => window.__smokeEvents.filter(event => event.type === 'app-close-requested').at(-1).requestId), firstCloseRequest.requestId);
+  await page.screenshot({ path: join(output, 'close-dark.png') });
+  await closeDialog.screenshot({ path: join(output, 'close-dialog-dark.png') });
+  await closeDialog.getByRole('button', { name: '继续使用', exact: true }).click();
+  await closeDialog.waitFor({ state: 'hidden' });
+  assert.equal(page.isClosed(), false);
+  await assert.rejects(page.evaluate(requestId => window.dockssh.invoke('app.confirmClose', { requestId, confirm: true }), firstCloseRequest.requestId), 'A cancelled close request must not be reusable');
+  await page.evaluate(id => window.dockssh.invoke('session.input', { sessionId: id, data: 'terminal-survives-cancelled-close\r' }), secondSessionId);
+  await page.waitForFunction(() => window.__smokeEvents.filter(event => event.type === 'terminal-data').map(event => atob(event.data)).join('').includes('terminal-survives-cancelled-close'));
+
   await page.getByRole('button', { name: '设置与数据', exact: true }).click();
   await page.getByRole('button', { name: '浅色', exact: true }).click();
   await page.getByRole('button', { name: '保存设置', exact: true }).click();
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
   await page.screenshot({ path: join(output, 'workspace-light.png') });
+  await requestClose();
+  await closeDialog.waitFor();
+  await page.screenshot({ path: join(output, 'close-light.png') });
+  await closeDialog.screenshot({ path: join(output, 'close-dialog-light.png') });
+  await page.keyboard.press('Escape');
+  await closeDialog.waitFor({ state: 'hidden' });
+  await page.getByTitle('使用帮助', { exact: true }).click();
+  const helpDialog = page.getByRole('dialog', { name: '欢迎使用栈桥 SSH', exact: true });
+  await helpDialog.waitFor();
+  await requestClose();
+  await closeDialog.waitFor();
+  assert.equal(await closeDialog.evaluate(element => element.contains(document.activeElement)), true, 'The close confirmation must be above an existing modal');
+  await page.keyboard.press('Escape');
+  await closeDialog.waitFor({ state: 'hidden' });
+  assert.equal(await helpDialog.isVisible(), true, 'Cancelling close must preserve the existing dialog');
+  await helpDialog.getByRole('button', { name: '关闭对话框', exact: true }).click();
   await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(960, 760));
   await page.waitForTimeout(200);
   assert.equal(await monitor.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, 'Metrics panel must fit a narrow desktop window');
@@ -131,9 +172,41 @@ try {
   assert.equal(after.settings.theme, 'light');
   if (initial.secureStorage) assert.equal(after.profiles[0].hasPassword, true);
   assert.equal((await readFile(join(userData, 'dockssh.sqlite'))).includes(Buffer.from('fixture-password')), false);
+
+  // A real, newly untrusted connection must not cover an already-open close dialog.
+  await page.evaluate(host => window.dockssh.invoke('hostkey.delete', { host: host.host, port: host.port }), after.knownHosts[0]);
+  await requestClose();
+  await closeDialog.waitFor();
+  const pendingConnection = await page.evaluate(profileId => window.dockssh.invoke('session.connect', { profileId, credentials: { password: 'fixture-password' } }), after.profiles[0].id);
+  await page.waitForFunction(id => window.__smokeEvents.some(event => event.type === 'hostkey' && event.sessionId === id), pendingConnection.sessionId);
+  await page.waitForFunction(() => document.querySelector('[data-close-count="connections"]')?.firstChild?.textContent === '3');
+  assert.equal(await page.getByRole('dialog', { name: '验证服务器身份', exact: true }).count(), 0, 'A late host-key challenge must wait behind the close confirmation');
+  assert.equal(await closeDialog.evaluate(element => element.contains(document.activeElement)), true);
+  await closeDialog.getByRole('button', { name: '继续使用', exact: true }).click();
+  await closeDialog.waitFor({ state: 'hidden' });
+  const waitingHostDialog = page.getByRole('dialog', { name: '验证服务器身份', exact: true });
+  await waitingHostDialog.waitFor();
+  await waitingHostDialog.getByLabel('信任并记住此服务器', { exact: true }).uncheck();
+  await requestClose();
+  await closeDialog.waitFor();
+  await closeDialog.getByRole('button', { name: '继续使用', exact: true }).click();
+  await closeDialog.waitFor({ state: 'hidden' });
+  assert.equal(await waitingHostDialog.getByLabel('信任并记住此服务器', { exact: true }).isChecked(), false, 'Cancelling close must preserve an existing challenge form');
+  await waitingHostDialog.getByRole('button', { name: '取消连接', exact: true }).click();
+  await waitingHostDialog.waitFor({ state: 'hidden' });
   assert.deepEqual(pageErrors, []);
-  await page.evaluate(async () => { for (const id of new Set(window.__smokeEvents.filter(e => e.type === 'session-state').map(e => e.sessionId))) await window.dockssh.invoke('session.disconnect', { sessionId: id }); });
-  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence.`);
+  await requestClose();
+  await closeDialog.waitFor();
+  const finalCloseRequestId = await page.evaluate(() => window.__smokeEvents.filter(event => event.type === 'app-close-requested').at(-1).requestId);
+  await page.evaluate(id => window.dockssh.invoke('session.disconnect', { sessionId: id }), sessionId);
+  await page.waitForFunction(() => document.querySelector('[data-close-count="connections"]')?.firstChild?.textContent === '1');
+  assert.equal(await page.evaluate(() => window.__smokeEvents.filter(event => event.type === 'app-close-requested').at(-1).requestId), finalCloseRequestId, 'Count updates must preserve the active close request');
+  await Promise.all([
+    desktop.waitForEvent('close', { timeout: 20000 }),
+    closeDialog.getByRole('button', { name: '关闭应用', exact: true }).click(),
+  ]);
+  desktop = undefined;
+  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence, themed close confirmation and shutdown.`);
 } catch (error) {
   if (desktop) { const page = await desktop.firstWindow().catch(() => null); if (page) { await page.screenshot({ path: join(output, 'smoke-failure.png') }).catch(() => {}); console.error(await page.locator('body').innerText().catch(() => 'No renderer text')); } }
   await desktop?.evaluate(({ app }) => app.exit(1)).catch(() => {});

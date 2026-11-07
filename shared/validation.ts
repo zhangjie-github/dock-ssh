@@ -116,6 +116,7 @@ const schemas: Record<CommandName, z.ZodTypeAny> = {
   'hostkey.delete': z.object({ host: hostSchema, port }).strip(),
   'dialog.privateKey': z.undefined(),
   'app.openDataFolder': z.undefined(),
+  'app.confirmClose': z.object({ requestId: id, confirm: z.boolean() }).strip(),
 };
 
 /** The IPC boundary accepts only known commands and strips untrusted extra properties. */

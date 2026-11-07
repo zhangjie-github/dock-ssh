@@ -1,0 +1,22 @@
+.close-app-intro {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  margin-bottom: 21px;
+}
+.close-app-intro .feature-icon { width: 44px; height: 44px; }
+.close-app-intro h3 { margin: 0 0 5px; color: var(--text); font-size: 15px; font-weight: 600; }
+.close-app-intro p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.close-app-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+.close-app-summary > div { padding: 13px 15px; background: var(--field); border: 1px solid var(--border); border-radius: 9px; }
+.close-app-summary dt { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
+.close-app-summary dd { display: flex; align-items: baseline; gap: 8px; margin: 7px 0 0; color: var(--text); font-size: 24px; font-weight: 500; font-variant-numeric: tabular-nums; line-height: 1.4; }
+.close-app-summary dd > span { color: var(--muted); font-size: 11px; font-weight: 400; }
+.close-app-transfer-note { margin: 14px 0 0; color: var(--yellow); font-size: 12px; }
+.close-app-error { margin: 15px 0 0; overflow-wrap: anywhere; }
+.close-app-actions .button { min-width: 92px; }
