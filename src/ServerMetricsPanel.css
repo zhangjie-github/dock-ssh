@@ -7,6 +7,7 @@
   background: var(--surface);
   color: var(--text);
 }
+.server-metrics.metrics-processes-open { max-height: 58vh; overflow-y: auto; overscroll-behavior: contain; }
 .metrics-header, .metrics-heading, .metrics-controls, .metric-label,
 .metric-network-rate, .metrics-footnote, .metrics-footnote button {
   display: flex;
@@ -27,6 +28,8 @@
 .metric-label > svg { flex: none; }
 .metric-label > span { white-space: nowrap; }
 .metric-label > small { margin-left: auto; font-size: 10px; white-space: nowrap; }
+.metric-process-link { margin-left: auto; padding: 1px 0 1px 5px; background: transparent; border: 0; color: var(--accent); font-size: 10px; white-space: nowrap; }
+.metric-process-link:hover { text-decoration: underline; }
 .metric-label > select { margin-left: auto; flex: 0 1 auto; max-width: 85px; width: auto; min-width: 42px; padding: 1px 2px; border: 0; border-radius: 4px; background: var(--field); color: var(--muted); font-size: 10px; height: 22px; }
 .metric-number { display: block; font-size: 17px; line-height: 1.45; font-weight: 500; font-variant-numeric: tabular-nums; letter-spacing: -.3px; }
 .metric-track { height: 3px; overflow: hidden; border-radius: 3px; background: var(--hover); margin: 4px 0 5px; }
@@ -41,6 +44,8 @@
 .metrics-footnote > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .metrics-footnote button { gap: 4px; padding: 2px 0; border: 0; background: none; color: var(--muted); font-size: 10px; white-space: nowrap; }
 .metrics-footnote button:hover { color: var(--accent); }
+.metrics-detail-actions { display: flex; align-items: center; justify-content: flex-end; gap: 13px; }
+.metrics-detail-actions > button.selected { color: var(--accent); }
 .metrics-details { border-top: 1px solid var(--border); padding-top: 9px; margin-top: 4px; max-height: 140px; overflow: auto; }
 .metrics-details dl { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; margin: 0 0 9px; }
 .metrics-details dl > div { min-width: 0; }
@@ -64,5 +69,7 @@
   .metrics-status { display: none; }
   .metrics-grid { gap: 8px 12px; }
   .metric-label > small { font-size: 9px; }
+  .metrics-footnote { flex-wrap: wrap; gap: 2px 9px; }
+  .metrics-detail-actions { margin-left: auto; gap: 10px; }
 }
 @media (prefers-reduced-motion: reduce) { .metric-track > span { transition: none; } }

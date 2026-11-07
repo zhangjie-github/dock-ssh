@@ -3,6 +3,7 @@ import { Activity, ArrowDown, ArrowUp, ChevronDown, ChevronUp, Cpu, HardDrive, I
 import type { ServerMetrics } from '../shared/types';
 import { errorMessage, invoke } from './api';
 import { formatMetricBytes, formatMetricPercent, formatMetricRate, formatUptime } from './metricsFormat';
+import { ProcessMemoryPanel } from './ProcessMemoryPanel';
 import './ServerMetricsPanel.css';
 
 const SAMPLE_INTERVAL = 5000;
@@ -25,6 +26,7 @@ export function ServerMetricsPanel({ sessionId, connected, serverLabel }: {
   const [paused, setPaused] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [details, setDetails] = useState(false);
+  const [processesOpen, setProcessesOpen] = useState(false);
   const [hidden, setHidden] = useState(document.hidden);
   const [refresh, setRefresh] = useState(0);
   const [diskChoice, setDiskChoice] = useState('');
@@ -85,8 +87,9 @@ export function ServerMetricsPanel({ sessionId, connected, serverLabel }: {
   const sampledTime = data ? new Date(data.sampledAt).toLocaleTimeString('zh-CN', { hour12: false }) : '';
   const showValues = !collapsed && !unsupported && !error;
   const retry = () => { setPaused(false); setRefresh(value => value + 1); };
+  const toggleProcesses = () => { setProcessesOpen(value => !value); setDetails(false); };
 
-  return <section className={`server-metrics metrics-state-${state}`} aria-label="服务器状态" data-session-id={sessionId} data-monitor-state={state}>
+  return <section className={`server-metrics metrics-state-${state} ${processesOpen ? 'metrics-processes-open' : ''}`} aria-label="服务器状态" data-session-id={sessionId} data-monitor-state={state}>
     <header className="metrics-header">
       <div className="metrics-heading"><Activity size={13} aria-hidden="true" /><strong>服务器状态</strong><span className="metrics-host" title={serverLabel}>{serverLabel}</span></div>
       <div className="metrics-controls">
@@ -109,7 +112,7 @@ export function ServerMetricsPanel({ sessionId, connected, serverLabel }: {
           <span className="metric-description">{data?.cpuPercent == null && data?.cpuCores != null ? '等待下一次采样' : '总处理器使用率'}</span>
         </div>
         <div className="metric-item" data-metric="memory">
-          <div className="metric-label"><MemoryStick size={13} aria-hidden="true" /><span>内存</span></div>
+          <div className="metric-label"><MemoryStick size={13} aria-hidden="true" /><span>内存</span><button className="metric-process-link" aria-label="查看进程内存" aria-expanded={processesOpen} onClick={() => { setProcessesOpen(true); setDetails(false); }}>查看进程</button></div>
           <strong className="metric-number">{formatMetricPercent(data?.memory?.usedPercent)}</strong>
           <UsageTrack value={data?.memory?.usedPercent} label="内存使用率" />
           <span className="metric-description">{data?.memory ? `${formatMetricBytes(data.memory.usedBytes)} / ${formatMetricBytes(data.memory.totalBytes)}` : '等待内存数据'}</span>
@@ -128,8 +131,9 @@ export function ServerMetricsPanel({ sessionId, connected, serverLabel }: {
         </div>
       </div>
       <div className="metrics-footnote"><span>{!connected ? '连接服务器后自动采集' : data ? `${paused || hidden ? '保留上次数据 · ' : ''}${sampledTime}` : '首次采样后显示资源数据'}</span>
-        <button aria-expanded={details} onClick={() => setDetails(value => !value)}>{data?.warnings.length ? <><Info size={11} />{data.warnings.length} 项提示 · </> : null}更多状态{details ? <ChevronUp size={12} /> : <ChevronDown size={12} />}</button>
+        <div className="metrics-detail-actions"><button className={processesOpen ? 'selected' : undefined} aria-label={processesOpen ? '收起进程内存' : '展开进程内存'} aria-expanded={processesOpen} onClick={toggleProcesses}><MemoryStick size={11} />进程内存{processesOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}</button><button aria-expanded={details} onClick={() => { setDetails(value => !value); setProcessesOpen(false); }}>{data?.warnings.length ? <><Info size={11} />{data.warnings.length} 项提示 · </> : null}更多状态{details ? <ChevronUp size={12} /> : <ChevronDown size={12} />}</button></div>
       </div>
+      {processesOpen && <ProcessMemoryPanel key={sessionId} snapshot={data?.processes} sessionId={sessionId} sampledAt={data?.sampledAt} connected={connected} suspended={paused ? 'paused' : hidden ? 'hidden' : null} />}
       {details && <div className="metrics-details">
         <dl><div><dt>系统负载（1 / 5 / 15 分钟）</dt><dd>{data?.loadAverage ? data.loadAverage.map(value => value.toFixed(2)).join(' / ') : '—'}</dd></div><div><dt>运行时间</dt><dd>{formatUptime(data?.uptimeSeconds)}</dd></div><div><dt>交换空间</dt><dd>{data?.swap ? data.swap.totalBytes === 0 ? '未启用' : `${formatMetricBytes(data.swap.usedBytes)} / ${formatMetricBytes(data.swap.totalBytes)}` : '—'}</dd></div><div><dt>所选磁盘可用</dt><dd>{formatMetricBytes(disk?.availableBytes)}</dd></div></dl>
         <p>磁盘显示容量使用率；网络显示所选网卡收发速率，不代表总带宽百分比。</p>

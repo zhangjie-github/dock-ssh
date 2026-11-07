@@ -45,7 +45,14 @@ describe('server metrics over a real SSH exec channel', () => {
     expect(first.interfaces.map(network => network.name)).toEqual(['eth0', 'eth1']);
     expect(first.interfaces[0].receiveBytesPerSecond).toBeNull();
     expect(first.defaultInterface).toBe('eth0');
+    expect(first.processes).toMatchObject({ totalCount: 18, truncated: false, warnings: [] });
+    expect(first.processes?.items).toHaveLength(18);
+    expect(first.processes?.items.slice(0, 5).map(process => process.pid)).toEqual([101, 202, 303, 401, 402]);
+    expect(first.processes?.items[0]).toEqual({ pid: 101, uid: 26, name: 'postgres', residentBytes: 512 * 1024 ** 2, memoryPercent: 6.25 });
+    expect(first.processes?.items.find(process => process.pid === 303)?.name).toBe('中文服务 worker');
+    expect(first.processes?.items.at(-1)).toMatchObject({ pid: 2, residentBytes: 0, memoryPercent: 0 });
     expect(fixture.execCommands[0]).toContain('/proc/stat');
+    expect(fixture.execCommands[0]).toContain('ps -e');
     expect(fixture.terminalInputs).toEqual([]);
     expect(output()).not.toContain('__DOCKSSH_METRICS');
 
@@ -67,6 +74,20 @@ describe('server metrics over a real SSH exec channel', () => {
     expect(values.every(value => value.sampledAt === values[0].sampledAt)).toBe(true);
     await sample();
     expect(fixture.metricsRequests).toBe(1);
+  });
+
+  it('keeps system metrics and the terminal available when process listing fails', async () => {
+    const { fixture, engine, events, sample, output } = await setup({ metrics: true, metricsMode: 'processes-error' });
+    const metrics = await sample();
+    expect(metrics.status).toBe('ok');
+    expect(metrics.processes).toBeNull();
+    expect(metrics.memory?.usedPercent).toBe(37.5);
+    expect(metrics.warnings.join(' ')).toMatch(/进程/);
+    expect(fixture.metricsRequests).toBe(1);
+    expect(events.some(event => event.type === 'session-state' && event.status === 'error')).toBe(false);
+    await engine.execute('session.input', { sessionId: 'metrics-session', data: 'process-list-failure-keeps-terminal\r' });
+    await until(() => output().includes('process-list-failure-keeps-terminal'));
+    await until(() => fixture.activeMetricChannels === 0);
   });
 
   it('bounds rejected exec channels, keeps the terminal usable and restores sampling after reconnect', async () => {
@@ -102,7 +123,12 @@ describe('server metrics over a real SSH exec channel', () => {
     expect(metrics.memory).toBeNull();
     expect(metrics.disks).toEqual([]);
     expect(metrics.interfaces).toEqual([]);
-    if (mode === 'partial') expect(metrics.warnings.length).toBeGreaterThan(0);
+    if (mode === 'partial') {
+      expect(metrics.warnings.length).toBeGreaterThan(0);
+      expect(metrics.processes?.items).toHaveLength(18);
+      expect(metrics.processes?.items.every(process => process.memoryPercent === null)).toBe(true);
+      expect(metrics.processes?.items[0].residentBytes).toBe(512 * 1024 ** 2);
+    } else expect(metrics.processes).toBeNull();
     expect(events.some(e => e.type === 'session-state' && e.status === 'error')).toBe(false);
   });
 

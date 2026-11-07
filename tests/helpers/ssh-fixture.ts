@@ -12,13 +12,25 @@ if (parsed instanceof Error || Array.isArray(parsed)) throw new Error('Test SSH 
 const parsedKey: ParsedKey = parsed;
 export const fixtureFingerprint = `SHA256:${createHash('sha256').update(parsed.getPublicSSH()).digest('base64').replace(/=+$/, '')}`;
 
-type MetricsMode = 'ok' | 'reject' | 'hang' | 'overflow' | 'unsupported' | 'partial';
+type MetricsMode = 'ok' | 'reject' | 'hang' | 'overflow' | 'unsupported' | 'partial' | 'processes-error';
 export interface SSHFixtureOptions {
   keyboardAuth?: boolean; rejectSftp?: boolean; keyAuth?: boolean;
   metrics?: boolean; metricsMode?: MetricsMode;
   sftpPageSize?: number; sftpDenyPaths?: string[]; sftpHangPaths?: string[];
   sftpAttributes?: Record<string, Partial<Attributes>>; sftpReadlinkDenyPaths?: string[];
 }
+
+// Deliberately unsorted ps fields: PID, numeric UID, RSS in KiB, executable name.
+// Names never contain command arguments; the UI must preserve spaces and Unicode.
+export const fixtureProcessRows = [
+  '202 1000 262144 python worker',
+  '402 1000 65536 background-b',
+  '101 26 524288 postgres',
+  '303 1000 131072 中文服务 worker',
+  '401 1000 65536 background-a',
+  ...Array.from({ length: 12 }, (_, index) => `${500 + index} 1000 ${1024 * (index + 1)} helper-${index + 1}`),
+  '2 0 0 kthreadd',
+].join('\n');
 
 /** Deterministic proc snapshots: five remote seconds, 40% CPU, 2 MB/s RX per step. */
 export function fixtureMetricsOutput(sample: number, mode: MetricsMode = 'ok'): string {
@@ -29,12 +41,14 @@ export function fixtureMetricsOutput(sample: number, mode: MetricsMode = 'ok'): 
   const network = `Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo: ${sample * 10000} 0 0 0 0 0 0 0 ${sample * 10000} 0 0 0 0 0 0 0\n  eth0: ${1000000 + sample * 10240000} 100 0 0 0 0 0 0 ${500000 + sample * 2560000} 100 0 0 0 0 0 0\n  eth1: ${100000 + sample * 5000} 10 0 0 0 0 0 0 ${100000 + sample * 10000} 10 0 0 0 0 0 0`;
   const route = 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0';
   const disk = 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 104857600 41943040 62914560 40% /\n/dev/sdb1 209715200 41943040 167772160 20% /data';
+  const processes = mode === 'processes-error' ? 'STATUS\terror'
+    : fixtureProcessRows.split('\n').map(line => `P\t${line}`).join('\n') + '\nCOUNT\t18\nLONG\t0\nSTATUS\tok';
   return section('PLATFORM', 'Linux') + section('UPTIME', `${10000 + sample * 5}.00 5000.00`)
     + section('CPU', mode === 'partial' ? '' : cpu)
     + section('MEMORY', mode === 'partial' ? '' : memory)
     + section('LOAD', '1.00 0.75 0.50 1/100 1234')
     + section('NETWORK', mode === 'partial' ? '' : network)
-    + section('ROUTE', route) + section('DISK', mode === 'partial' ? '' : disk) + section('END');
+    + section('ROUTE', route) + section('DISK', mode === 'partial' ? '' : disk) + section('PROCESSES', processes) + section('END');
 }
 
 export async function createSSHFixture(options: SSHFixtureOptions = {}) {

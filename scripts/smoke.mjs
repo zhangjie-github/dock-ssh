@@ -65,13 +65,48 @@ try {
   assert.equal(await monitor.getByLabel('监控网卡').inputValue(), 'eth0');
   assert.equal(await monitor.locator('.metric-network-receive strong').innerText(), '2.0 MiB/s');
   assert.equal(await monitor.locator('.metric-network-transmit strong').innerText(), '500 KiB/s');
+  const processPanel = page.getByRole('region', { name: '进程内存', exact: true });
+  assert.equal(await processPanel.count(), 0, 'The process list starts collapsed to preserve terminal space');
+  await monitor.getByRole('button', { name: '展开进程内存', exact: true }).click();
+  await processPanel.waitFor();
+  const processRows = processPanel.locator('[data-process-pid]');
+  const processFilter = processPanel.getByLabel('筛选进程', { exact: true });
+  const processLimit = processPanel.getByLabel('显示进程数量', { exact: true });
+  await page.waitForFunction(() => document.querySelectorAll('[data-process-pid]').length === 10);
+  assert.equal(await processPanel.getAttribute('data-session-id'), sessionId);
+  assert.equal(await processRows.first().getAttribute('data-process-pid'), '101');
+  assert.equal(await processRows.first().locator('[data-resident-bytes]').getAttribute('data-resident-bytes'), String(512 * 1024 ** 2));
+  assert.equal(await processRows.first().locator('[data-memory-percent]').getAttribute('data-memory-percent'), '6.25');
+  assert.match(await processRows.first().innerText(), /postgres/);
+  await processLimit.selectOption('all');
+  assert.equal(await processRows.count(), 18);
+  const processBytes = await processRows.locator('[data-resident-bytes]').evaluateAll(elements => elements.map(element => Number(element.dataset.residentBytes)));
+  assert.ok(processBytes.every((value, index) => index === 0 || processBytes[index - 1] >= value), 'Processes must be ranked by resident memory');
+  await processFilter.fill('中文');
+  assert.equal(await processRows.count(), 1);
+  assert.equal(await processRows.first().getAttribute('data-process-pid'), '303');
+  await processFilter.fill('202');
+  assert.equal(await processRows.count(), 1);
+  assert.match(await processRows.first().innerText(), /python worker/);
+  await processFilter.fill('no-such-process');
+  assert.equal(await processRows.count(), 0);
+  await processFilter.fill('');
+  assert.equal(await processRows.count(), 18);
+  await page.screenshot({ path: join(output, 'process-memory-dark.png') });
   await monitor.getByRole('button', { name: '暂停服务器监控', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('.server-metrics')?.getAttribute('data-monitor-state') === 'paused');
   const pausedRequests = fixture.metricsRequests;
+  const pausedProcessRows = await processRows.allTextContents();
+  const pausedProcessSample = await processPanel.getAttribute('data-sampled-at');
   await page.waitForTimeout(5300);
   assert.equal(fixture.metricsRequests, pausedRequests, 'Paused monitoring must not issue more exec requests');
+  assert.deepEqual(await processRows.allTextContents(), pausedProcessRows, 'Paused process memory must retain its previous snapshot');
+  assert.equal(await processPanel.getAttribute('data-sampled-at'), pausedProcessSample);
   await monitor.getByRole('button', { name: '恢复服务器监控', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('.server-metrics')?.getAttribute('data-monitor-state') === 'ready');
+  await processFilter.fill('postgres');
+  await monitor.getByRole('button', { name: '收起进程内存', exact: true }).click();
+  await processPanel.waitFor({ state: 'hidden' });
   await page.evaluate(id => window.dockssh.invoke('session.input', { sessionId: id, data: 'dockssh-smoke-terminal\r' }), sessionId);
   await page.waitForFunction(() => window.__smokeEvents.filter(e => e.type === 'terminal-data').map(e => atob(e.data)).join('').includes('dockssh-smoke-terminal'));
   assert.ok(fixture.terminalInputs.every(input => !input.includes('__DOCKSSH_METRICS')), 'Monitoring must never type into the interactive shell');
@@ -312,6 +347,13 @@ try {
   const secondSessionId = await page.evaluate(() => window.__smokeEvents.filter(e => e.type === 'session-state' && e.status === 'connected').at(-1).sessionId);
   assert.equal(await monitor.getAttribute('data-session-id'), secondSessionId);
   await page.waitForFunction(() => document.querySelector('[aria-label="CPU使用率"]')?.getAttribute('aria-valuenow') === '40', undefined, { timeout: 15000 });
+  assert.equal(await processPanel.count(), 0, 'A new session starts with a collapsed process list');
+  await monitor.getByRole('button', { name: '展开进程内存', exact: true }).click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-process-pid]').length === 10);
+  assert.equal(await processPanel.getAttribute('data-session-id'), secondSessionId);
+  assert.equal(await processFilter.inputValue(), '', 'Another session must not inherit a process filter');
+  assert.equal(await processLimit.inputValue(), '10');
+  await monitor.getByRole('button', { name: '收起进程内存', exact: true }).click();
 
   // Enter-directory prepares one safely quoted command; it must not type or broadcast it.
   await fileRow(terminalDirectory).waitFor();
@@ -384,6 +426,10 @@ try {
   await page.getByRole('button', { name: '保存设置', exact: true }).click();
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
   await page.screenshot({ path: join(output, 'workspace-light.png') });
+  await monitor.getByRole('button', { name: '展开进程内存', exact: true }).click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-process-pid]').length === 10);
+  await page.screenshot({ path: join(output, 'process-memory-light.png') });
+  await monitor.getByRole('button', { name: '收起进程内存', exact: true }).click();
   await requestClose();
   await closeDialog.waitFor();
   await page.screenshot({ path: join(output, 'close-light.png') });
@@ -404,6 +450,15 @@ try {
   await page.waitForTimeout(200);
   assert.equal(await monitor.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, 'Metrics panel must fit a narrow desktop window');
   await page.screenshot({ path: join(output, 'monitor-narrow.png') });
+  await monitor.getByRole('button', { name: '展开进程内存', exact: true }).click();
+  await processLimit.selectOption('all');
+  assert.equal(await processRows.count(), 18);
+  assert.equal(await processPanel.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, 'Process memory must fit the narrow monitor panel');
+  assert.ok((await page.locator('.terminal-deck').boundingBox()).height >= 80, 'Expanding processes must leave room for the terminal');
+  await processRows.last().scrollIntoViewIfNeeded();
+  assert.equal(await processRows.last().isVisible(), true);
+  await page.screenshot({ path: join(output, 'process-memory-narrow.png') });
+  await monitor.getByRole('button', { name: '收起进程内存', exact: true }).click();
   const narrowViewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   // Position the real context-menu event at the lower viewport edge to exercise clamping.
   await fileRow(terminalDirectory).dispatchEvent('contextmenu', { clientX: narrowViewport.width - 2, clientY: narrowViewport.height - 2 });
@@ -473,7 +528,7 @@ try {
     closeDialog.getByRole('button', { name: '关闭应用', exact: true }).click(),
   ]);
   desktop = undefined;
-  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, file/directory/background menus, clipboard boundary stub, fresh properties, recursive sizes, menu transfers/rename/permissions/delete, safe per-session directory command, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence, themed close confirmation and shutdown.`);
+  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, file/directory/background menus, clipboard boundary stub, fresh properties, recursive sizes, menu transfers/rename/permissions/delete, safe per-session directory command, process memory ranking/filtering/pause/session isolation, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence, themed close confirmation and shutdown.`);
 } catch (error) {
   if (desktop) { const page = await desktop.firstWindow().catch(() => null); if (page) { await page.screenshot({ path: join(output, 'smoke-failure.png') }).catch(() => {}); console.error(await page.locator('body').innerText().catch(() => 'No renderer text')); } }
   await desktop?.evaluate(({ app }) => app.exit(1)).catch(() => {});

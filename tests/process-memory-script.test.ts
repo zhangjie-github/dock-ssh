@@ -1,0 +1,60 @@
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { describe, expect, it } from 'vitest';
+import { METRICS_COMMAND, METRICS_MAX_BYTES, PROCESS_MEMORY_LIMIT, parseMetricsSample } from '../electron/server-metrics';
+
+function shellPath() {
+  if (process.platform !== 'win32') return '/bin/sh';
+  const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8', windowsHide: true });
+  const candidate = resolve(git.stdout?.trim() || '.', '../../..', 'bin/bash.exe');
+  return existsSync(candidate) ? candidate : undefined;
+}
+const shell = shellPath();
+const script = METRICS_COMMAND.slice("sh -c '".length, -1).replaceAll("'\\''", "'");
+const base = `uname() { printf 'Linux\\n'; }
+cat() { if [ "$1" = /proc/meminfo ]; then printf 'MemTotal: 1024000 kB\\nMemAvailable: 512000 kB\\n'; fi; }
+df() { printf '/dev/test 1000 500 500 50%% /\\n'; }
+`;
+
+describe.skipIf(!shell)('fixed metrics shell script', () => {
+  const run = (setup: string) => {
+    const result = spawnSync(shell!, [], { input: base + setup + '\n' + script, encoding: 'utf8', timeout: 10000, windowsHide: true, maxBuffer: 2 * METRICS_MAX_BYTES });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    return { output: result.stdout, metrics: parseMetricsSample(result.stdout, 'script-session').metrics };
+  };
+
+  it('passes POSIX-shell syntax validation', () => {
+    const result = spawnSync(shell!, ['-n'], { input: script, encoding: 'utf8', timeout: 5000, windowsHide: true });
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('preserves ps/sort failure status while keeping system memory available', () => {
+    for (const setup of [
+      `ps() { printf '8 0 100 incomplete\\n'; return 1; }`,
+      `ps() { printf '8 0 100 init\\n'; }; sort() { return 1; }`,
+    ]) {
+      const result = run(setup).metrics;
+      expect(result.processes).toBeNull();
+      expect(result.memory?.totalBytes).toBe(1024000 * 1024);
+      expect(result.disks).toHaveLength(1);
+    }
+  });
+
+  it('emits only the highest-RSS rows, total count and bounded records from the real pipeline', () => {
+    const { metrics, output } = run(`ps() { awk 'BEGIN { for (i=1; i<=2001; i++) printf "%d 0 %d worker %d\\n", i, i, i }'; }`);
+    expect(metrics.processes?.items).toHaveLength(PROCESS_MEMORY_LIMIT);
+    expect(metrics.processes).toMatchObject({ totalCount: 2001, truncated: true });
+    expect(metrics.processes?.items[0]).toMatchObject({ pid: 2001, residentBytes: 2001 * 1024 });
+    expect(metrics.processes?.items.at(-1)?.pid).toBe(2);
+    expect(Buffer.byteLength(output)).toBeLessThan(METRICS_MAX_BYTES);
+  });
+
+  it('prefixes marker-like names and flags overlong records', () => {
+    const { metrics } = run(`ps() { printf '7 0 9 __DOCKSSH_METRICS_V1_END__\\n'; awk 'BEGIN { printf "8 0 10 "; for(i=0;i<500;i++) printf "x"; print "" }'; }`);
+    expect(metrics.processes?.items).toHaveLength(2);
+    expect(metrics.processes?.items[1].name).toBe('__DOCKSSH_METRICS_V1_END__');
+    expect(metrics.processes?.warnings.join(' ')).toContain('截短');
+  });
+});

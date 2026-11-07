@@ -32,6 +32,8 @@ export interface TunnelSpec { id?: string; sessionId: string; type: 'local' | 'r
 export interface Tunnel extends TunnelSpec { id: string; status: 'active' | 'closed' | 'error'; error?: string }
 export interface DiskMetric { filesystem: string; mount: string; totalBytes: number; usedBytes: number; availableBytes: number; usedPercent: number }
 export interface NetworkMetric { name: string; receivedBytes: number; transmittedBytes: number; receiveBytesPerSecond: number | null; transmitBytesPerSecond: number | null }
+export interface ProcessMemoryMetric { pid: number; uid: number | null; name: string; residentBytes: number | null; memoryPercent: number | null }
+export interface ProcessMemorySnapshot { items: ProcessMemoryMetric[]; totalCount: number; truncated: boolean; warnings: string[] }
 export interface ServerMetrics {
   sessionId: string; sampledAt: number; status: 'ok' | 'unsupported'; platform: string;
   cpuPercent: number | null; cpuCores: number | null; loadAverage: [number, number, number] | null;
@@ -39,6 +41,7 @@ export interface ServerMetrics {
   memory: { totalBytes: number; usedBytes: number; availableBytes: number; usedPercent: number } | null;
   swap: { totalBytes: number; usedBytes: number; usedPercent: number } | null;
   disks: DiskMetric[]; interfaces: NetworkMetric[]; defaultInterface: string | null; warnings: string[];
+  processes: ProcessMemorySnapshot | null;
 }
 export type AppEvent =
   | { type: 'app-close-requested'; requestId: string; activeConnections: number; pendingTransfers: number }

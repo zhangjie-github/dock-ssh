@@ -10,6 +10,7 @@ function output(overrides: Record<string, string> = {}): string {
     NETWORK: 'Inter-| Receive | Transmit\n lo: 500 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n eth0: 1000 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0\n eth1: 3000 1 0 0 0 0 0 0 4000 1 0 0 0 0 0 0',
     ROUTE: 'Iface Destination Gateway Flags RefCnt Use Metric Mask\neth1 00000000 01020304 0003 0 0 100 00000000\neth0 00000000 01020304 0003 0 0 10 00000000',
     DISK: 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 10000 6000 3000 67% /\n/dev/sdb1 20000 4000 16000 20% /data disk',
+    PROCESSES: 'COUNT\t0\nLONG\t0\nSTATUS\tok',
     ...overrides,
   };
   return Object.entries(sections).map(([name, content]) => `__DOCKSSH_METRICS_V1_${name}__\n${content}\n`).join('') + '__DOCKSSH_METRICS_V1_END__\n';

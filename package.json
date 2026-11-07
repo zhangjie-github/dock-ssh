@@ -1,6 +1,6 @@
 {
   "name": "dockssh",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "栈桥 SSH — a local-first desktop SSH and SFTP workspace",
   "private": true,
   "type": "module",

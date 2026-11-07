@@ -1,4 +1,4 @@
-import type { DiskMetric, NetworkMetric, ServerMetrics } from '../shared/types';
+import type { DiskMetric, NetworkMetric, ProcessMemoryMetric, ProcessMemorySnapshot, ServerMetrics } from '../shared/types';
 
 /** Fixed, read-only command: it never includes connection names, paths or user input. */
 const LINUX_METRICS_SCRIPT = `LC_ALL=C; export LC_ALL
@@ -23,6 +23,27 @@ printf '\\n__DOCKSSH_METRICS_V1_ROUTE__\\n'
 cat /proc/net/route 2>/dev/null || :
 printf '\\n__DOCKSSH_METRICS_V1_DISK__\\n'
 df -Pk -l 2>/dev/null || df -Pk / 2>/dev/null || :
+printf '\\n__DOCKSSH_METRICS_V1_PROCESSES__\\n'
+if dockssh_processes=$(ps -e -o pid= -o uid= -o rss= -o comm= 2>/dev/null) &&
+   dockssh_processes=$(printf '%s\\n' "$dockssh_processes" | sort -k3,3nr -k1,1n 2>/dev/null); then
+  if printf '%s\\n' "$dockssh_processes" | awk '
+    NF {
+      count++
+      if (count <= 2000) {
+        if (length($0) > 384) shortened++
+        printf "P\\t%s\\n", substr($0, 1, 384)
+      }
+    }
+    END { printf "COUNT\\t%d\\nLONG\\t%d\\n", count, shortened }
+  ' 2>/dev/null; then
+    printf 'STATUS\\tok\\n'
+  else
+    printf 'STATUS\\terror\\n'
+  fi
+else
+  printf 'STATUS\\terror\\n'
+fi
+unset dockssh_processes
 printf '\\n__DOCKSSH_METRICS_V1_END__\\n'`;
 
 // The login shell may be fish/csh. Only the fixed literal is passed to POSIX sh.
@@ -31,6 +52,7 @@ export const METRICS_COMMAND = "sh -c '" + LINUX_METRICS_SCRIPT.replace(/'/g, "'
 export const METRICS_TIMEOUT_MS = 8000;
 export const METRICS_MAX_BYTES = 1024 * 1024;
 export const METRICS_CACHE_MS = 1000;
+export const PROCESS_MEMORY_LIMIT = 2000;
 
 export interface MetricsBaseline {
   uptime: number | null;
@@ -48,6 +70,51 @@ function unsigned(value: string | undefined): number | null {
 function counter(value: string | undefined): bigint | null {
   if (!value || !/^\d{1,30}$/.test(value)) return null;
   return BigInt(value);
+}
+function safeInteger(value: string | undefined, maximum = Number.MAX_SAFE_INTEGER): number | null {
+  if (!value || !/^\d+$/.test(value)) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= maximum ? parsed : null;
+}
+
+/** Every record is prefixed, so process names cannot become metrics section markers. */
+function processMemory(data: string | undefined, totalMemory: number | undefined): ProcessMemorySnapshot | null {
+  if (data === undefined) return null;
+  const lines = data.split(/\r?\n/);
+  const statuses = lines.filter(line => line.startsWith('STATUS\t'));
+  const counts = lines.filter(line => line.startsWith('COUNT\t'));
+  const shortened = lines.filter(line => line.startsWith('LONG\t'));
+  if (statuses.length !== 1 || statuses[0] !== 'STATUS\tok' || counts.length !== 1 || shortened.length !== 1) return null;
+  const totalCount = safeInteger(counts[0].slice(6)), longCount = safeInteger(shortened[0].slice(5));
+  if (totalCount === null || longCount === null) return null;
+  const records = lines.filter(line => line.startsWith('P\t'));
+  const metadataLines = statuses.length + counts.length + shortened.length;
+  const warnings: string[] = [];
+  if (records.length !== Math.min(totalCount, PROCESS_MEMORY_LIMIT) || lines.length !== records.length + metadataLines) warnings.push('部分进程记录缺失或格式无效，列表可能不完整。');
+  const items: ProcessMemoryMetric[] = [];
+  const pids = new Set<number>();
+  let invalid = 0, unknown = 0;
+  for (const line of records) {
+    const match = /^P\t\s*(\S+)\s+(\S+)\s+(\S+)(?:[ \t]+(.*))?$/.exec(line);
+    if (!match) { invalid++; continue; }
+    const pid = safeInteger(match[1], 0x7fffffff);
+    if (pid === null || pid === 0 || pids.has(pid)) { invalid++; continue; }
+    const uid = safeInteger(match[2], 0xffffffff);
+    const rss = safeInteger(match[3], Math.floor(Number.MAX_SAFE_INTEGER / 1024));
+    const residentBytes = rss === null ? null : rss * 1024;
+    const name = (match[4] ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, '�').trim().slice(0, 384);
+    if (uid === null || residentBytes === null || !name) unknown++;
+    pids.add(pid);
+    items.push({ pid, uid, name: name || '（未知）', residentBytes,
+      memoryPercent: residentBytes !== null && totalMemory !== undefined && Number.isSafeInteger(totalMemory) && totalMemory > 0 ? residentBytes / totalMemory * 100 : null });
+  }
+  items.sort((a, b) => (b.residentBytes ?? -1) - (a.residentBytes ?? -1) || a.pid - b.pid);
+  const truncated = totalCount > PROCESS_MEMORY_LIMIT || items.length > PROCESS_MEMORY_LIMIT;
+  if (invalid) warnings.push(`${invalid} 条进程记录无效或重复，未展示这些记录。`);
+  if (unknown) warnings.push(`${unknown} 个进程存在无法读取的字段，以 — 或未知显示。`);
+  if (longCount) warnings.push(`${longCount} 个进程名称过长，已截短显示。`);
+  if (truncated) warnings.push(`最多展示内存占用最高的 ${PROCESS_MEMORY_LIMIT} 个进程。`);
+  return { items: items.slice(0, PROCESS_MEMORY_LIMIT), totalCount, truncated, warnings };
 }
 function sections(output: string): Map<string, string> {
   if (Buffer.byteLength(output, 'utf8') > METRICS_MAX_BYTES) throw new Error('服务器监控输出超过大小限制。');
@@ -68,7 +135,7 @@ export function parseMetricsSample(output: string, sessionId: string, previous?:
   const data = sections(output);
   const platform = (data.get('PLATFORM') ?? '').split(/\r?\n/)[0].slice(0, 128);
   if (!platform) throw new Error('无法识别服务器操作系统。');
-  const metrics: ServerMetrics = { sessionId, sampledAt, status: platform === 'Linux' ? 'ok' : 'unsupported', platform, cpuPercent: null, cpuCores: null, loadAverage: null, uptimeSeconds: null, memory: null, swap: null, disks: [], interfaces: [], defaultInterface: null, warnings: [] };
+  const metrics: ServerMetrics = { sessionId, sampledAt, status: platform === 'Linux' ? 'ok' : 'unsupported', platform, cpuPercent: null, cpuCores: null, loadAverage: null, uptimeSeconds: null, memory: null, swap: null, disks: [], interfaces: [], defaultInterface: null, processes: null, warnings: [] };
   const baseline: MetricsBaseline = { uptime: null, cpu: null, cores: null, network: new Map() };
   if (platform !== 'Linux') return { metrics, baseline };
 
@@ -100,6 +167,8 @@ export function parseMetricsSample(output: string, sessionId: string, previous?:
     if (match) { const value = Number(match[2]) * 1024; if (Number.isFinite(value)) memory.set(match[1], value); }
   }
   const total = memory.get('MemTotal');
+  metrics.processes = processMemory(data.get('PROCESSES'), total);
+  if (metrics.processes === null) metrics.warnings.push('无法读取进程内存；服务器可能缺少兼容的 ps / sort / awk 命令，或当前账号无权读取。');
   let available = memory.get('MemAvailable');
   if (available === undefined && memory.has('MemFree')) {
     available = memory.get('MemFree')! + (memory.get('Buffers') ?? 0) + (memory.get('Cached') ?? 0) + (memory.get('SReclaimable') ?? 0) - (memory.get('Shmem') ?? 0);
