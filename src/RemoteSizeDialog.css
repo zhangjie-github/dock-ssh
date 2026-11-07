@@ -1,0 +1,27 @@
+.remote-size-identity { display: flex; align-items: center; gap: 13px; margin-bottom: 19px; }
+.remote-size-identity > div { min-width: 0; }
+.remote-size-identity strong { display: block; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.remote-size-identity code { display: block; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; margin-top: 4px; }
+.remote-size-loading { display: flex; flex-direction: column; align-items: center; gap: 11px; padding: 24px 6px 26px; color: var(--muted); text-align: center; }
+.remote-size-loading > svg { color: var(--accent); }
+.remote-size-loading strong { color: var(--text); font-size: 13px; font-weight: 500; }
+.remote-size-loading p { font-size: 11px; }
+.remote-size-value { padding: 17px 19px; border: 1px solid var(--border); border-radius: 9px; background: var(--field); }
+.remote-size-value > span { display: block; color: var(--muted); font-size: 11px; }
+.remote-size-value > strong { display: block; color: var(--text); font-size: 28px; line-height: 1.5; font-weight: 500; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.remote-size-value > small { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.remote-size-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 17px 0 0; }
+.remote-size-counts dt { color: var(--muted); font-size: 10px; }
+.remote-size-counts dd { margin: 4px 0 0; font-size: 16px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.remote-size-explanation { margin-top: 18px; color: var(--muted); font-size: 11px; line-height: 1.8; }
+.remote-size-incomplete { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; margin-bottom: 13px; border: 1px solid color-mix(in srgb, var(--yellow) 28%, var(--border)); border-radius: 7px; background: color-mix(in srgb, var(--yellow) 6%, var(--surface)); color: var(--yellow); }
+.remote-size-incomplete > svg { flex: none; margin-top: 2px; }
+.remote-size-incomplete strong { font-size: 12px; font-weight: 500; }
+.remote-size-incomplete p { margin-top: 2px; font-size: 11px; }
+.remote-size-issues { max-height: 150px; overflow: auto; padding-left: 17px; margin: 13px 0 0; font-size: 11px; line-height: 1.8; color: var(--muted); overflow-wrap: anywhere; }
+.remote-size-error { margin: 17px 0; }
+.remote-file-menu { position: fixed; z-index: 1200; min-width: 164px; max-width: calc(100vw - 16px); padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised); color: var(--text); box-shadow: var(--shadow); }
+.remote-file-menu > button { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 34px; padding: 8px 11px; border: 0; border-radius: 5px; background: transparent; color: var(--text); font-size: 12px; text-align: left; }
+.remote-file-menu > button > svg { color: var(--muted); flex: none; }
+.remote-file-menu > button:hover, .remote-file-menu > button:focus-visible { background: var(--accent-soft); color: var(--accent); }
+@media (max-width: 520px) { .remote-size-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

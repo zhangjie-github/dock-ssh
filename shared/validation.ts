@@ -95,6 +95,8 @@ const schemas: Record<CommandName, z.ZodTypeAny> = {
   'session.logging': session.extend({ enabled: z.boolean() }),
   'metrics.sample': session,
   'files.list': file,
+  'files.size': file.extend({ requestId: id }),
+  'files.size.cancel': session.extend({ requestId: id }),
   'files.mkdir': file,
   'files.rename': session.extend({ oldPath: path, newPath: path }),
   'files.delete': file.extend({ isDirectory: z.boolean() }),

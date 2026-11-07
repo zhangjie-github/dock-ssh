@@ -10,6 +10,7 @@ import { pipeline } from 'node:stream/promises';
 import { SocksClient } from 'socks';
 import type { AppEvent, Credentials, Profile, RemoteFile, ServerMetrics, Transfer, Tunnel, TunnelSpec, WorkerConnect } from '../shared/types';
 import { METRICS_COMMAND, METRICS_TIMEOUT_MS, METRICS_MAX_BYTES, METRICS_CACHE_MS, parseMetricsSample, type MetricsBaseline } from './server-metrics';
+import { RemoteSizeScanner } from './remote-size';
 
 const HIGH_WATER = 256 * 1024;
 const LOW_WATER = 64 * 1024;
@@ -22,6 +23,7 @@ interface Session {
   output: Buffer[]; outputBytes: number; flushTimer?: NodeJS.Timeout;
   sftp?: SFTPWrapper; sftpPromise?: Promise<SFTPWrapper>; log?: WriteStream; logBlocked: boolean;
   sockets: Set<Duplex>;
+  sizeScanner?: RemoteSizeScanner;
   metrics?: { baseline?: MetricsBaseline; last?: ServerMetrics; lastError?: Error; blockedError?: Error; lastAt?: number; opening?: boolean; pending?: Promise<ServerMetrics>; cancel?: () => void };
 }
 interface Challenge {
@@ -91,6 +93,13 @@ export class SSHEngine {
       case 'session.logging': return this.logging(args);
       case 'metrics.sample': return this.sampleMetrics(args.sessionId);
       case 'files.list': return this.listFiles(args.sessionId, args.path);
+      case 'files.size': {
+        const s = this.connected(args.sessionId);
+        const requestId = requiredString(args.requestId, '统计编号', 200);
+        const remotePath = requiredString(args.path, '路径');
+        return (s.sizeScanner ??= new RemoteSizeScanner(s.client)).measure(s.id, requestId, remotePath);
+      }
+      case 'files.size.cancel': this.sessions.get(args.sessionId)?.sizeScanner?.cancel(args.requestId); return;
       case 'files.mkdir': { const sftp = await this.sftp(args.sessionId); return this.sftpVoid(cb => sftp.mkdir(requiredString(args.path, '路径'), cb)); }
       case 'files.rename': { const sftp = await this.sftp(args.sessionId); return this.sftpVoid(cb => sftp.rename(requiredString(args.oldPath, '原路径'), requiredString(args.newPath, '新路径'), cb)); }
       case 'files.delete': {
@@ -573,6 +582,7 @@ export class SSHEngine {
   private cleanup(s: Session): void {
     if (s.closed) return; this.flushOutput(s); s.closed = true; s.ready = false;
     s.metrics?.cancel?.(); s.metrics = undefined;
+    s.sizeScanner?.dispose(); s.sizeScanner = undefined;
     for (const [id, challenge] of this.challenges) if (challenge.sessionId === s.id) { this.challenges.delete(id); clearTimeout(challenge.timer); try { challenge.resolve(challenge.kind === 'host' ? false : []); } catch {} }
     for (const job of this.transfers.values()) if (job.transfer.sessionId === s.id && ['running', 'queued'].includes(job.transfer.status)) this.cancelTransfer(job.transfer.id);
     for (const [id, record] of this.tunnels) if (record.tunnel.sessionId === s.id) void this.closeTunnel(id).catch(() => {});

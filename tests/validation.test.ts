@@ -5,6 +5,13 @@ import type { CommandName } from '../shared/types';
 const minimumProfile = { name: '应用服务器', host: 'example.test', username: 'dev' };
 
 describe('IPC validation', () => {
+  it('validates read-only file-size requests and scopes cancellation to a session and request', () => {
+    const request = { sessionId: 'session-1', requestId: 'size-1', path: "/tmp/目录 ' $(test)" };
+    expect(validateCommand('files.size', { ...request, command: 'untrusted', followSymlinks: true })).toEqual(request);
+    expect(validateCommand('files.size.cancel', { ...request, force: true })).toEqual({ sessionId: request.sessionId, requestId: request.requestId });
+    expect(() => validateCommand('files.size', { ...request, path: '/bad\0path' })).toThrow();
+    expect(() => validateCommand('files.size.cancel', { ...request, requestId: '' })).toThrow();
+  });
   it('requires an explicit boolean decision and a valid close request identifier', () => {
     expect(validateCommand('app.confirmClose', { requestId: 'close-1', confirm: false, force: true })).toEqual({ requestId: 'close-1', confirm: false });
     expect(() => validateCommand('app.confirmClose', { requestId: '', confirm: true })).toThrow();

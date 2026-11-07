@@ -15,7 +15,16 @@ const fixturePath = join(output, 'ssh-fixture.cjs');
 await build({ entryPoints: [join(root, 'tests/helpers/ssh-fixture.ts')], outfile: fixturePath, bundle: true, platform: 'node', format: 'cjs', external: ['ssh2'] });
 const { createSSHFixture } = await import(pathToFileURL(fixturePath).href);
 const fixture = await createSSHFixture({ metrics: true });
-await writeFile(join(fixture.directory, 'hello.txt'), 'DockSSH SFTP smoke test\n中文文件内容\n');
+const helloContent = 'DockSSH SFTP smoke test\n中文文件内容\n';
+await writeFile(join(fixture.directory, 'hello.txt'), helloContent);
+const measuredFiles = [
+  ['report.bin', Buffer.alloc(1536, 65)],
+  ['nested/说明.txt', Buffer.from('嵌套目录中的中文文件\n')],
+  ['.hidden', Buffer.from('hidden file\n')],
+];
+const measuredDirectoryBytes = measuredFiles.reduce((sum, [, contents]) => sum + contents.length, 0);
+await mkdir(join(fixture.directory, 'measure-dir', 'nested'), { recursive: true });
+for (const [name, contents] of measuredFiles) await writeFile(join(fixture.directory, 'measure-dir', name), contents);
 const env = { ...process.env, DOCKSSH_USER_DATA: userData, DOCKSSH_SMOKE: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.DOCKSSH_DEV_URL;
@@ -69,6 +78,62 @@ try {
   await page.getByRole('dialog', { name: '新建远程文件夹' }).getByLabel('名称', { exact: true }).fill('smoke-folder');
   await page.getByRole('dialog', { name: '新建远程文件夹' }).getByRole('button', { name: '保存', exact: true }).click();
   await page.locator('.file-row').filter({ hasText: 'smoke-folder' }).waitFor();
+
+  // File sizes come from the real SFTP fixture, including nested/hidden files.
+  const fileMenu = page.getByRole('menu', { name: '远程文件操作', exact: true });
+  const sizeDialog = page.getByRole('dialog', { name: '查看大小', exact: true });
+  const expectSize = async (bytes, files, directories) => {
+    await page.waitForFunction(expected => {
+      const result = document.querySelector('.remote-size-result');
+      return result?.getAttribute('data-complete') === 'true'
+        && result.getAttribute('data-size-bytes') === String(expected);
+    }, bytes, { timeout: 15000 });
+    if (files !== undefined) {
+      assert.equal(await sizeDialog.locator('[data-size-count="files"]').innerText(), String(files));
+      assert.equal(await sizeDialog.locator('[data-size-count="directories"]').innerText(), String(directories));
+    }
+    const exactSize = await sizeDialog.locator('[data-size-exact]').innerText();
+    assert.match(exactSize, /字节/);
+    assert.equal(exactSize.replace(/\D/g, ''), String(bytes));
+  };
+  const helloRow = page.locator('.file-row').filter({ hasText: 'hello.txt' });
+  const rowBounds = await helloRow.boundingBox();
+  assert.ok(rowBounds);
+  await helloRow.click({ button: 'right', position: { x: rowBounds.width - 3, y: rowBounds.height - 3 } });
+  await fileMenu.waitFor();
+  const menuBounds = await fileMenu.boundingBox();
+  const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+  assert.ok(menuBounds && menuBounds.x >= 0 && menuBounds.y >= 0
+    && menuBounds.x + menuBounds.width <= viewport.width + 1
+    && menuBounds.y + menuBounds.height <= viewport.height + 1, 'The file context menu must stay inside the viewport');
+  await page.screenshot({ path: join(output, 'file-size-menu.png') });
+  await fileMenu.getByRole('menuitem', { name: '查看大小', exact: true }).click();
+  await sizeDialog.waitFor();
+  await expectSize(Buffer.byteLength(helloContent));
+  assert.equal(await sizeDialog.getByText('hello.txt', { exact: true }).isVisible(), true);
+  await sizeDialog.getByRole('button', { name: '关闭', exact: true }).click();
+  await sizeDialog.waitFor({ state: 'hidden' });
+
+  const measuredRow = page.locator('.file-row').filter({ hasText: 'measure-dir' });
+  await measuredRow.focus();
+  await page.keyboard.press('Shift+F10');
+  await fileMenu.waitFor();
+  await page.keyboard.press('Escape');
+  await fileMenu.waitFor({ state: 'hidden' });
+  await measuredRow.click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '查看大小', exact: true }).click();
+  await expectSize(measuredDirectoryBytes, measuredFiles.length, 1);
+  assert.equal(await sizeDialog.getByText('measure-dir', { exact: true }).isVisible(), true);
+  await page.screenshot({ path: join(output, 'file-size-directory.png') });
+  await sizeDialog.screenshot({ path: join(output, 'file-size-directory-dialog.png') });
+  await sizeDialog.getByRole('button', { name: '关闭', exact: true }).click();
+  await sizeDialog.waitFor({ state: 'hidden' });
+
+  await page.locator('.file-row').filter({ hasText: 'smoke-folder' }).click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '查看大小', exact: true }).click();
+  await expectSize(0, 0, 0);
+  await sizeDialog.getByRole('button', { name: '关闭', exact: true }).click();
+  await sizeDialog.waitFor({ state: 'hidden' });
 
   // File dialogs are replaced only in this test process; actual main/worker transfer code runs.
   const uploadFile = join(userData, 'upload.txt');
@@ -206,7 +271,7 @@ try {
     closeDialog.getByRole('button', { name: '关闭应用', exact: true }).click(),
   ]);
   desktop = undefined;
-  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence, themed close confirmation and shutdown.`);
+  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, file context menu and recursive sizes, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence, themed close confirmation and shutdown.`);
 } catch (error) {
   if (desktop) { const page = await desktop.firstWindow().catch(() => null); if (page) { await page.screenshot({ path: join(output, 'smoke-failure.png') }).catch(() => {}); console.error(await page.locator('body').innerText().catch(() => 'No renderer text')); } }
   await desktop?.evaluate(({ app }) => app.exit(1)).catch(() => {});

@@ -16,6 +16,7 @@ type MetricsMode = 'ok' | 'reject' | 'hang' | 'overflow' | 'unsupported' | 'part
 export interface SSHFixtureOptions {
   keyboardAuth?: boolean; rejectSftp?: boolean; keyAuth?: boolean;
   metrics?: boolean; metricsMode?: MetricsMode;
+  sftpPageSize?: number; sftpDenyPaths?: string[]; sftpHangPaths?: string[];
 }
 
 /** Deterministic proc snapshots: five remote seconds, 40% CPU, 2 MB/s RX per step. */
@@ -43,6 +44,7 @@ export async function createSSHFixture(options: SSHFixtureOptions = {}) {
   let authenticated = 0, metricsRequests = 0, sessionRequests = 0;
   const terminalInputs: string[] = [], execCommands: string[] = [];
   const metricsChannels = new Set<ServerChannel>();
+  const sftpChannels = new Set<SFTPWrapper>();
   const track = (socket: net.Socket) => { sockets.add(socket); socket.on('error', () => {}); socket.on('close', () => sockets.delete(socket)); return socket; };
   const server = new Server({ hostKeys: [keys.private] }, client => {
     clients.add(client); client.on('error', () => {}); client.on('close', () => clients.delete(client));
@@ -88,7 +90,13 @@ export async function createSSHFixture(options: SSHFixtureOptions = {}) {
         channel.exit(0);
         channel.end();
       });
-      session.on('sftp', (acceptSftp, reject) => options.rejectSftp ? reject() : installSftp(acceptSftp(), directory));
+      session.on('sftp', (acceptSftp, reject) => {
+        if (options.rejectSftp) { reject(); return; }
+        const channel = acceptSftp();
+        sftpChannels.add(channel);
+        channel.once('close', () => sftpChannels.delete(channel));
+        installSftp(channel, directory, options);
+      });
     });
     client.on('tcpip', (accept, reject, info) => {
       const socket = track(net.createConnection({ host: info.destIP, port: info.destPort }));
@@ -119,6 +127,7 @@ export async function createSSHFixture(options: SSHFixtureOptions = {}) {
     get metricsRequests() { return metricsRequests; },
     get sessionRequests() { return sessionRequests; },
     get activeMetricChannels() { return metricsChannels.size; },
+    get activeSftpChannels() { return sftpChannels.size; },
     get terminalInputs() { return [...terminalInputs]; },
     get execCommands() { return [...execCommands]; },
     async close() {
@@ -133,10 +142,10 @@ export async function createSSHFixture(options: SSHFixtureOptions = {}) {
   };
 }
 
-function installSftp(sftp: SFTPWrapper, directory: string): void {
+function installSftp(sftp: SFTPWrapper, directory: string, options: SSHFixtureOptions): void {
   const status = utils.sftp.STATUS_CODE;
   const files = new Map<string, fs.FileHandle>();
-  const dirs = new Map<string, { path: string; read: boolean }>();
+  const dirs = new Map<string, { path: string; offset: number }>();
   let next = 1;
   const local = (remote: string) => {
     const result = path.resolve(directory, '.' + path.posix.resolve('/', remote));
@@ -146,16 +155,25 @@ function installSftp(sftp: SFTPWrapper, directory: string): void {
   const run = (id: number, action: () => Promise<void>) => { void action().catch((error: NodeJS.ErrnoException) => sftp.status(id, error.code === 'ENOENT' ? status.NO_SUCH_FILE : error.code === 'EACCES' ? status.PERMISSION_DENIED : status.FAILURE)); };
   const attrs = (stat: Awaited<ReturnType<typeof fs.stat>>) => ({ mode: Number(stat.mode), size: Number(stat.size), uid: 1000, gid: 1000, atime: Math.floor(Number(stat.atimeMs) / 1000), mtime: Math.floor(Number(stat.mtimeMs) / 1000) });
   sftp.on('error', () => {});
-  sftp.on('close', () => { for (const handle of files.values()) void handle.close().catch(() => {}); });
+  sftp.on('close', () => { sftp.end(); for (const handle of files.values()) void handle.close().catch(() => {}); });
   sftp.on('REALPATH', (id: number, remote: string) => sftp.name(id, [{ filename: path.posix.resolve('/', remote), longname: '', attrs: { mode: 0o40755, uid: 1000, gid: 1000, size: 0, atime: 0, mtime: 0 } }]));
-  for (const event of ['STAT', 'LSTAT']) sftp.on(event, (id: number, remote: string) => run(id, async () => sftp.attrs(id, attrs(await fs.stat(local(remote))))));
-  sftp.on('OPENDIR', (id: number, remote: string) => run(id, async () => { await fs.readdir(local(remote)); const handle = String(next++); dirs.set(handle, { path: local(remote), read: false }); sftp.handle(id, Buffer.from(handle)); }));
+  const blocked = (id: number, remote: string) => {
+    if (options.sftpHangPaths?.includes(remote)) return true;
+    if (options.sftpDenyPaths?.includes(remote)) { sftp.status(id, status.PERMISSION_DENIED); return true; }
+    return false;
+  };
+  for (const event of ['STAT', 'LSTAT']) sftp.on(event, (id: number, remote: string) => {
+    if (!blocked(id, remote)) run(id, async () => sftp.attrs(id, attrs(await (event === 'LSTAT' ? fs.lstat : fs.stat)(local(remote)))));
+  });
+  sftp.on('OPENDIR', (id: number, remote: string) => {
+    if (!blocked(id, remote)) run(id, async () => { await fs.readdir(local(remote)); const handle = String(next++); dirs.set(handle, { path: local(remote), offset: 0 }); sftp.handle(id, Buffer.from(handle)); });
+  });
   sftp.on('READDIR', (id: number, handle: Buffer) => run(id, async () => {
     const dir = dirs.get(handle.toString()); if (!dir) { sftp.status(id, status.FAILURE); return; }
-    if (dir.read) { sftp.status(id, status.EOF); return; } dir.read = true;
-    const entries = await fs.readdir(dir.path);
+    const entries = (await fs.readdir(dir.path)).slice(dir.offset, dir.offset + (options.sftpPageSize ?? 64));
+    dir.offset += entries.length;
     if (!entries.length) { sftp.status(id, status.EOF); return; }
-    sftp.name(id, await Promise.all(entries.map(async name => ({ filename: name, longname: name, attrs: attrs(await fs.stat(path.join(dir.path, name))) }))));
+    sftp.name(id, await Promise.all(entries.map(async name => ({ filename: name, longname: name, attrs: attrs(await fs.lstat(path.join(dir.path, name))) }))));
   }));
   sftp.on('OPEN', (id: number, remote: string, flags: number) => run(id, async () => {
     const handle = await fs.open(local(remote), utils.sftp.flagsToString(flags) || 'r'); const key = String(next++); files.set(key, handle); sftp.handle(id, Buffer.from(key));
