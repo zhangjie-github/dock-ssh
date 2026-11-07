@@ -1,0 +1,127 @@
+import { Server, utils, type Connection, type SFTPWrapper, type ServerChannel, type ParsedKey } from 'ssh2';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import * as os from 'node:os';
+import * as net from 'node:net';
+import { createHash } from 'node:crypto';
+import type { Profile } from '../../shared/types';
+
+const keys = utils.generateKeyPairSync('ed25519');
+const parsed = utils.parseKey(keys.private);
+if (parsed instanceof Error || Array.isArray(parsed)) throw new Error('Test SSH key generation failed');
+const parsedKey: ParsedKey = parsed;
+export const fixtureFingerprint = `SHA256:${createHash('sha256').update(parsed.getPublicSSH()).digest('base64').replace(/=+$/, '')}`;
+
+export async function createSSHFixture(options: { keyboardAuth?: boolean; rejectSftp?: boolean; keyAuth?: boolean } = {}) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'dockssh-test-'));
+  const clients = new Set<Connection>();
+  const remoteServers = new Map<number, net.Server>();
+  const sockets = new Set<net.Socket>();
+  let authenticated = 0;
+  const track = (socket: net.Socket) => { sockets.add(socket); socket.on('error', () => {}); socket.on('close', () => sockets.delete(socket)); return socket; };
+  const server = new Server({ hostKeys: [keys.private] }, client => {
+    clients.add(client); client.on('error', () => {}); client.on('close', () => clients.delete(client));
+    client.on('authentication', ctx => {
+      if (ctx.username !== 'tester') return ctx.reject();
+      if (options.keyAuth) {
+        if (ctx.method !== 'publickey' || !ctx.key.data.equals(parsedKey.getPublicSSH())) return ctx.reject(['publickey']);
+        if (ctx.signature && parsedKey.verify(ctx.blob!, ctx.signature, ctx.hashAlgo) !== true) return ctx.reject(['publickey']);
+        ctx.accept();
+      } else if (options.keyboardAuth) {
+        if (ctx.method !== 'keyboard-interactive') return ctx.reject(['keyboard-interactive']);
+        ctx.prompt([{ prompt: 'Verification code: ', echo: false }], answers => answers[0] === '123456' ? ctx.accept() : ctx.reject());
+      } else if (ctx.method === 'password' && ctx.password === 'fixture-password') ctx.accept();
+      else ctx.reject(['password']);
+    });
+    client.on('ready', () => { authenticated++; });
+    client.on('session', accept => {
+      const session = accept();
+      session.on('pty', acceptPty => acceptPty?.());
+      session.on('window-change', acceptResize => acceptResize?.());
+      session.on('shell', acceptShell => {
+        const channel = acceptShell(); channel.on('error', () => {});
+        const hello = Buffer.from('欢迎 DockSSH\r\n$ ');
+        channel.write(hello.subarray(0, 1)); channel.write(hello.subarray(1));
+        channel.on('data', (data: Buffer) => channel.write(data));
+      });
+      session.on('sftp', (acceptSftp, reject) => options.rejectSftp ? reject() : installSftp(acceptSftp(), directory));
+    });
+    client.on('tcpip', (accept, reject, info) => {
+      const socket = track(net.createConnection({ host: info.destIP, port: info.destPort }));
+      socket.once('error', () => reject());
+      socket.once('connect', () => { const channel = accept(); channel.on('error', () => {}); socket.pipe(channel).pipe(socket); channel.on('close', () => socket.destroy()); socket.on('close', () => channel.destroy()); });
+    });
+    client.on('request', (accept, reject, name, info) => {
+      if (name === 'cancel-tcpip-forward') { remoteServers.get(info.bindPort)?.close(); remoteServers.delete(info.bindPort); accept?.(); return; }
+      if (name !== 'tcpip-forward') { reject?.(); return; }
+      const remote = net.createServer(socket => {
+        track(socket); const port = (remote.address() as net.AddressInfo).port;
+        client.forwardOut(info.bindAddr, port, socket.remoteAddress || '127.0.0.1', socket.remotePort || 0, (error, channel: ServerChannel) => {
+          if (error) { socket.destroy(); return; } channel.on('error', () => {});
+          socket.pipe(channel).pipe(socket); channel.on('close', () => socket.destroy()); socket.on('close', () => channel.destroy());
+        });
+      });
+      remote.once('error', () => reject?.());
+      remote.listen(info.bindPort, info.bindAddr, () => { const port = (remote.address() as net.AddressInfo).port; remoteServers.set(port, remote); accept?.(port); });
+    });
+  });
+  server.on('error', () => {});
+  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => resolve()); });
+  const port = (server.address() as net.AddressInfo).port;
+  const now = new Date().toISOString();
+  const profile: Profile = { id: 'test-profile', name: 'Local test fixture', host: '127.0.0.1', port, username: 'tester', group: 'tests', tags: [], favorite: false, authType: 'password', keepaliveInterval: 0, readyTimeout: 5000, environment: 'testing', createdAt: now, updatedAt: now };
+  return {
+    directory, port, profile, privateKey: keys.private, get authenticated() { return authenticated; },
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      for (const remote of remoteServers.values()) remote.close();
+      for (const client of clients) client.end();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      const resolved = path.resolve(directory);
+      if (!resolved.startsWith(path.resolve(os.tmpdir()) + path.sep + 'dockssh-test-')) throw new Error('Refusing unsafe test cleanup');
+      await fs.rm(resolved, { recursive: true, force: true });
+    },
+  };
+}
+
+function installSftp(sftp: SFTPWrapper, directory: string): void {
+  const status = utils.sftp.STATUS_CODE;
+  const files = new Map<string, fs.FileHandle>();
+  const dirs = new Map<string, { path: string; read: boolean }>();
+  let next = 1;
+  const local = (remote: string) => {
+    const result = path.resolve(directory, '.' + path.posix.resolve('/', remote));
+    if (result !== directory && !result.startsWith(directory + path.sep)) throw new Error('Invalid fixture path');
+    return result;
+  };
+  const run = (id: number, action: () => Promise<void>) => { void action().catch((error: NodeJS.ErrnoException) => sftp.status(id, error.code === 'ENOENT' ? status.NO_SUCH_FILE : error.code === 'EACCES' ? status.PERMISSION_DENIED : status.FAILURE)); };
+  const attrs = (stat: Awaited<ReturnType<typeof fs.stat>>) => ({ mode: Number(stat.mode), size: Number(stat.size), uid: 1000, gid: 1000, atime: Math.floor(Number(stat.atimeMs) / 1000), mtime: Math.floor(Number(stat.mtimeMs) / 1000) });
+  sftp.on('error', () => {});
+  sftp.on('close', () => { for (const handle of files.values()) void handle.close().catch(() => {}); });
+  sftp.on('REALPATH', (id: number, remote: string) => sftp.name(id, [{ filename: path.posix.resolve('/', remote), longname: '', attrs: { mode: 0o40755, uid: 1000, gid: 1000, size: 0, atime: 0, mtime: 0 } }]));
+  for (const event of ['STAT', 'LSTAT']) sftp.on(event, (id: number, remote: string) => run(id, async () => sftp.attrs(id, attrs(await fs.stat(local(remote))))));
+  sftp.on('OPENDIR', (id: number, remote: string) => run(id, async () => { await fs.readdir(local(remote)); const handle = String(next++); dirs.set(handle, { path: local(remote), read: false }); sftp.handle(id, Buffer.from(handle)); }));
+  sftp.on('READDIR', (id: number, handle: Buffer) => run(id, async () => {
+    const dir = dirs.get(handle.toString()); if (!dir) { sftp.status(id, status.FAILURE); return; }
+    if (dir.read) { sftp.status(id, status.EOF); return; } dir.read = true;
+    const entries = await fs.readdir(dir.path);
+    if (!entries.length) { sftp.status(id, status.EOF); return; }
+    sftp.name(id, await Promise.all(entries.map(async name => ({ filename: name, longname: name, attrs: attrs(await fs.stat(path.join(dir.path, name))) }))));
+  }));
+  sftp.on('OPEN', (id: number, remote: string, flags: number) => run(id, async () => {
+    const handle = await fs.open(local(remote), utils.sftp.flagsToString(flags) || 'r'); const key = String(next++); files.set(key, handle); sftp.handle(id, Buffer.from(key));
+  }));
+  sftp.on('WRITE', (id: number, handle: Buffer, offset: number, data: Buffer) => run(id, async () => { await files.get(handle.toString())!.write(data, 0, data.length, offset); sftp.status(id, status.OK); }));
+  sftp.on('READ', (id: number, handle: Buffer, offset: number, length: number) => run(id, async () => { const data = Buffer.alloc(length); const { bytesRead } = await files.get(handle.toString())!.read(data, 0, length, offset); if (!bytesRead) sftp.status(id, status.EOF); else sftp.data(id, data.subarray(0, bytesRead)); }));
+  sftp.on('FSTAT', (id: number, handle: Buffer) => run(id, async () => sftp.attrs(id, attrs(await files.get(handle.toString())!.stat()))));
+  sftp.on('CLOSE', (id: number, handle: Buffer) => run(id, async () => { const key = handle.toString(); if (files.has(key)) { await files.get(key)!.close(); files.delete(key); } dirs.delete(key); sftp.status(id, status.OK); }));
+  sftp.on('MKDIR', (id: number, remote: string) => run(id, async () => { await fs.mkdir(local(remote)); sftp.status(id, status.OK); }));
+  sftp.on('RMDIR', (id: number, remote: string) => run(id, async () => { await fs.rmdir(local(remote)); sftp.status(id, status.OK); }));
+  sftp.on('REMOVE', (id: number, remote: string) => run(id, async () => { await fs.unlink(local(remote)); sftp.status(id, status.OK); }));
+  sftp.on('SETSTAT', (id: number, remote: string, attr: { mode?: number }) => run(id, async () => { if (attr.mode !== undefined) await fs.chmod(local(remote), attr.mode); sftp.status(id, status.OK); }));
+  sftp.on('RENAME', (id: number, oldPath: string, newPath: string) => run(id, async () => {
+    try { await fs.lstat(local(newPath)); sftp.status(id, status.FAILURE); return; } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    await fs.rename(local(oldPath), local(newPath)); sftp.status(id, status.OK);
+  }));
+  sftp.on('EXTENDED', (id: number) => sftp.status(id, status.OP_UNSUPPORTED));
+}
