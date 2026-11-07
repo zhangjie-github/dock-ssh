@@ -14,7 +14,7 @@ const userData = await mkdtemp(join(output, 'smoke-data-'));
 const fixturePath = join(output, 'ssh-fixture.cjs');
 await build({ entryPoints: [join(root, 'tests/helpers/ssh-fixture.ts')], outfile: fixturePath, bundle: true, platform: 'node', format: 'cjs', external: ['ssh2'] });
 const { createSSHFixture } = await import(pathToFileURL(fixturePath).href);
-const fixture = await createSSHFixture();
+const fixture = await createSSHFixture({ metrics: true });
 await writeFile(join(fixture.directory, 'hello.txt'), 'DockSSH SFTP smoke test\n中文文件内容\n');
 const env = { ...process.env, DOCKSSH_USER_DATA: userData, DOCKSSH_SMOKE: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
@@ -45,8 +45,25 @@ try {
   await page.getByRole('button', { name: '确认并连接', exact: true }).click();
   await page.waitForFunction(() => window.__smokeEvents.some(e => e.type === 'session-state' && e.status === 'connected'), { timeout: 20000 });
   const sessionId = await page.evaluate(() => window.__smokeEvents.find(e => e.type === 'session-state' && e.status === 'connected').sessionId);
+  const monitor = page.getByRole('region', { name: '服务器状态', exact: true });
+  await monitor.waitFor();
+  assert.equal(await monitor.getAttribute('data-session-id'), sessionId);
+  await page.waitForFunction(() => document.querySelector('[aria-label="CPU使用率"]')?.getAttribute('aria-valuenow') === '40', undefined, { timeout: 15000 });
+  assert.equal(await monitor.getByRole('meter', { name: '内存使用率' }).getAttribute('aria-valuenow'), '37.5');
+  assert.equal(await monitor.getByRole('meter', { name: '磁盘使用率' }).getAttribute('aria-valuenow'), '40');
+  assert.equal(await monitor.getByLabel('监控网卡').inputValue(), 'eth0');
+  assert.equal(await monitor.locator('.metric-network-receive strong').innerText(), '2.0 MiB/s');
+  assert.equal(await monitor.locator('.metric-network-transmit strong').innerText(), '500 KiB/s');
+  await monitor.getByRole('button', { name: '暂停服务器监控', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('.server-metrics')?.getAttribute('data-monitor-state') === 'paused');
+  const pausedRequests = fixture.metricsRequests;
+  await page.waitForTimeout(5300);
+  assert.equal(fixture.metricsRequests, pausedRequests, 'Paused monitoring must not issue more exec requests');
+  await monitor.getByRole('button', { name: '恢复服务器监控', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('.server-metrics')?.getAttribute('data-monitor-state') === 'ready');
   await page.evaluate(id => window.dockssh.invoke('session.input', { sessionId: id, data: 'dockssh-smoke-terminal\r' }), sessionId);
   await page.waitForFunction(() => window.__smokeEvents.filter(e => e.type === 'terminal-data').map(e => atob(e.data)).join('').includes('dockssh-smoke-terminal'));
+  assert.ok(fixture.terminalInputs.every(input => !input.includes('__DOCKSSH_METRICS')), 'Monitoring must never type into the interactive shell');
   await page.locator('.file-row').filter({ hasText: 'hello.txt' }).waitFor({ timeout: 10000 });
   await page.getByTitle('新建文件夹', { exact: true }).click();
   await page.getByRole('dialog', { name: '新建远程文件夹' }).getByLabel('名称', { exact: true }).fill('smoke-folder');
@@ -72,6 +89,9 @@ try {
     if (await authDialog.isVisible()) { await authDialog.getByLabel('密码', { exact: true }).fill('fixture-password'); await authDialog.getByRole('button', { name: '连接', exact: true }).click(); }
   }
   await page.waitForFunction(() => new Set(window.__smokeEvents.filter(e => e.type === 'session-state' && e.status === 'connected').map(e => e.sessionId)).size >= 2, { timeout: 20000 });
+  const secondSessionId = await page.evaluate(() => window.__smokeEvents.filter(e => e.type === 'session-state' && e.status === 'connected').at(-1).sessionId);
+  assert.equal(await monitor.getAttribute('data-session-id'), secondSessionId);
+  await page.waitForFunction(() => document.querySelector('[aria-label="CPU使用率"]')?.getAttribute('aria-valuenow') === '40', undefined, { timeout: 15000 });
   await page.getByRole('button', { name: '分屏', exact: true }).click();
   assert.equal(await page.locator('.terminal-pane:visible').count(), 2);
   const divider = page.getByRole('separator', { name: '调整终端分屏比例' });
@@ -87,6 +107,11 @@ try {
   await page.getByRole('button', { name: '保存设置', exact: true }).click();
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
   await page.screenshot({ path: join(output, 'workspace-light.png') });
+  await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(960, 760));
+  await page.waitForTimeout(200);
+  assert.equal(await monitor.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, 'Metrics panel must fit a narrow desktop window');
+  await page.screenshot({ path: join(output, 'monitor-narrow.png') });
+  await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1440, 940));
   await page.getByTitle('管理快捷命令', { exact: true }).click();
   const commands = page.getByRole('dialog', { name: '快捷命令管理' });
   await commands.getByLabel('名称', { exact: true }).fill('测试参数命令');
@@ -108,7 +133,7 @@ try {
   assert.equal((await readFile(join(userData, 'dockssh.sqlite'))).includes(Buffer.from('fixture-password')), false);
   assert.deepEqual(pageErrors, []);
   await page.evaluate(async () => { for (const id of new Set(window.__smokeEvents.filter(e => e.type === 'session-state').map(e => e.sessionId))) await window.dockssh.invoke('session.disconnect', { sessionId: id }); });
-  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, profile save, host trust, SSH terminal, SFTP directory and file transfer, resizable split, command parameters, themes, encrypted persistence.`);
+  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence.`);
 } catch (error) {
   if (desktop) { const page = await desktop.firstWindow().catch(() => null); if (page) { await page.screenshot({ path: join(output, 'smoke-failure.png') }).catch(() => {}); console.error(await page.locator('body').innerText().catch(() => 'No renderer text')); } }
   await desktop?.evaluate(({ app }) => app.exit(1)).catch(() => {});

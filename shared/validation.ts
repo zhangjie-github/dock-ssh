@@ -93,6 +93,7 @@ const schemas: Record<CommandName, z.ZodTypeAny> = {
   'session.trust': z.object({ challengeId: id, accept: z.boolean(), remember: z.boolean() }).strip(),
   'session.auth': z.object({ challengeId: id, answers: z.array(secret).max(32) }).strip(),
   'session.logging': session.extend({ enabled: z.boolean() }),
+  'metrics.sample': session,
   'files.list': file,
   'files.mkdir': file,
   'files.rename': session.extend({ oldPath: path, newPath: path }),

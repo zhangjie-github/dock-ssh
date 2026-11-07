@@ -12,12 +12,37 @@ if (parsed instanceof Error || Array.isArray(parsed)) throw new Error('Test SSH 
 const parsedKey: ParsedKey = parsed;
 export const fixtureFingerprint = `SHA256:${createHash('sha256').update(parsed.getPublicSSH()).digest('base64').replace(/=+$/, '')}`;
 
-export async function createSSHFixture(options: { keyboardAuth?: boolean; rejectSftp?: boolean; keyAuth?: boolean } = {}) {
+type MetricsMode = 'ok' | 'reject' | 'hang' | 'overflow' | 'unsupported' | 'partial';
+export interface SSHFixtureOptions {
+  keyboardAuth?: boolean; rejectSftp?: boolean; keyAuth?: boolean;
+  metrics?: boolean; metricsMode?: MetricsMode;
+}
+
+/** Deterministic proc snapshots: five remote seconds, 40% CPU, 2 MB/s RX per step. */
+export function fixtureMetricsOutput(sample: number, mode: MetricsMode = 'ok'): string {
+  const section = (name: string, body = '') => `__DOCKSSH_METRICS_V1_${name}__\n${body}\n`;
+  if (mode === 'unsupported') return section('PLATFORM', 'Darwin') + section('END');
+  const cpu = `cpu  ${1000 + sample * 120} 0 ${500 + sample * 80} ${3500 + sample * 300} 0 0 0 0 300 0\ncpu0 500 0 250 1750 0 0 0 0 150 0\ncpu1 500 0 250 1750 0 0 0 0 150 0`;
+  const memory = 'MemTotal:        8388608 kB\nMemFree:         2097152 kB\nMemAvailable:    5242880 kB\nBuffers:          262144 kB\nCached:          2097152 kB\nSwapTotal:       2097152 kB\nSwapFree:        1572864 kB';
+  const network = `Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo: ${sample * 10000} 0 0 0 0 0 0 0 ${sample * 10000} 0 0 0 0 0 0 0\n  eth0: ${1000000 + sample * 10240000} 100 0 0 0 0 0 0 ${500000 + sample * 2560000} 100 0 0 0 0 0 0\n  eth1: ${100000 + sample * 5000} 10 0 0 0 0 0 0 ${100000 + sample * 10000} 10 0 0 0 0 0 0`;
+  const route = 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0';
+  const disk = 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 104857600 41943040 62914560 40% /\n/dev/sdb1 209715200 41943040 167772160 20% /data';
+  return section('PLATFORM', 'Linux') + section('UPTIME', `${10000 + sample * 5}.00 5000.00`)
+    + section('CPU', mode === 'partial' ? '' : cpu)
+    + section('MEMORY', mode === 'partial' ? '' : memory)
+    + section('LOAD', '1.00 0.75 0.50 1/100 1234')
+    + section('NETWORK', mode === 'partial' ? '' : network)
+    + section('ROUTE', route) + section('DISK', mode === 'partial' ? '' : disk) + section('END');
+}
+
+export async function createSSHFixture(options: SSHFixtureOptions = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'dockssh-test-'));
   const clients = new Set<Connection>();
   const remoteServers = new Map<number, net.Server>();
   const sockets = new Set<net.Socket>();
-  let authenticated = 0;
+  let authenticated = 0, metricsRequests = 0;
+  const terminalInputs: string[] = [], execCommands: string[] = [];
+  const metricsChannels = new Set<ServerChannel>();
   const track = (socket: net.Socket) => { sockets.add(socket); socket.on('error', () => {}); socket.on('close', () => sockets.delete(socket)); return socket; };
   const server = new Server({ hostKeys: [keys.private] }, client => {
     clients.add(client); client.on('error', () => {}); client.on('close', () => clients.delete(client));
@@ -42,7 +67,25 @@ export async function createSSHFixture(options: { keyboardAuth?: boolean; reject
         const channel = acceptShell(); channel.on('error', () => {});
         const hello = Buffer.from('欢迎 DockSSH\r\n$ ');
         channel.write(hello.subarray(0, 1)); channel.write(hello.subarray(1));
-        channel.on('data', (data: Buffer) => channel.write(data));
+        channel.on('data', (data: Buffer) => { terminalInputs.push(data.toString()); channel.write(data); });
+      });
+      session.on('exec', (acceptExec, rejectExec, info) => {
+        execCommands.push(info.command);
+        if (!options.metrics) { rejectExec(); return; }
+        metricsRequests++;
+        const mode = options.metricsMode ?? 'ok';
+        if (mode === 'reject') { rejectExec(); return; }
+        const channel = acceptExec();
+        metricsChannels.add(channel);
+        channel.on('error', () => {});
+        channel.once('close', () => metricsChannels.delete(channel));
+        // Consume the unused stdin side so ssh2 emits end/close promptly.
+        channel.resume();
+        if (mode === 'hang') return;
+        if (mode === 'overflow') { channel.end(Buffer.alloc(1024 * 1024 + 1, 65)); return; }
+        channel.write(fixtureMetricsOutput(metricsRequests, mode));
+        channel.exit(0);
+        channel.end();
       });
       session.on('sftp', (acceptSftp, reject) => options.rejectSftp ? reject() : installSftp(acceptSftp(), directory));
     });
@@ -72,6 +115,10 @@ export async function createSSHFixture(options: { keyboardAuth?: boolean; reject
   const profile: Profile = { id: 'test-profile', name: 'Local test fixture', host: '127.0.0.1', port, username: 'tester', group: 'tests', tags: [], favorite: false, authType: 'password', keepaliveInterval: 0, readyTimeout: 5000, environment: 'testing', createdAt: now, updatedAt: now };
   return {
     directory, port, profile, privateKey: keys.private, get authenticated() { return authenticated; },
+    get metricsRequests() { return metricsRequests; },
+    get activeMetricChannels() { return metricsChannels.size; },
+    get terminalInputs() { return [...terminalInputs]; },
+    get execCommands() { return [...execCommands]; },
     async close() {
       for (const socket of sockets) socket.destroy();
       for (const remote of remoteServers.values()) remote.close();

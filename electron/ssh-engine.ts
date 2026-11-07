@@ -8,7 +8,8 @@ import * as net from 'node:net';
 import { type Duplex, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { SocksClient } from 'socks';
-import type { AppEvent, Credentials, Profile, RemoteFile, Transfer, Tunnel, TunnelSpec, WorkerConnect } from '../shared/types';
+import type { AppEvent, Credentials, Profile, RemoteFile, ServerMetrics, Transfer, Tunnel, TunnelSpec, WorkerConnect } from '../shared/types';
+import { METRICS_COMMAND, METRICS_TIMEOUT_MS, METRICS_MAX_BYTES, METRICS_CACHE_MS, parseMetricsSample, type MetricsBaseline } from './server-metrics';
 
 const HIGH_WATER = 256 * 1024;
 const LOW_WATER = 64 * 1024;
@@ -21,6 +22,7 @@ interface Session {
   output: Buffer[]; outputBytes: number; flushTimer?: NodeJS.Timeout;
   sftp?: SFTPWrapper; sftpPromise?: Promise<SFTPWrapper>; log?: WriteStream; logBlocked: boolean;
   sockets: Set<Duplex>;
+  metrics?: { baseline?: MetricsBaseline; last?: ServerMetrics; lastError?: Error; lastAt?: number; opening?: boolean; pending?: Promise<ServerMetrics>; cancel?: () => void };
 }
 interface Challenge {
   sessionId: string; kind: 'host' | 'auth'; timer: NodeJS.Timeout;
@@ -87,6 +89,7 @@ export class SSHEngine {
       case 'session.trust': return this.answerChallenge(args.challengeId, 'host', !!args.accept, !!args.remember);
       case 'session.auth': return this.answerChallenge(args.challengeId, 'auth', args.answers);
       case 'session.logging': return this.logging(args);
+      case 'metrics.sample': return this.sampleMetrics(args.sessionId);
       case 'files.list': return this.listFiles(args.sessionId, args.path);
       case 'files.mkdir': { const sftp = await this.sftp(args.sessionId); return this.sftpVoid(cb => sftp.mkdir(requiredString(args.path, '路径'), cb)); }
       case 'files.rename': { const sftp = await this.sftp(args.sessionId); return this.sftpVoid(cb => sftp.rename(requiredString(args.oldPath, '原路径'), requiredString(args.newPath, '新路径'), cb)); }
@@ -125,6 +128,66 @@ export class SSHEngine {
       this.startSession(s, input).catch(error => this.fail(s, error));
     });
     return { sessionId: s.id };
+  }
+
+  /** A bounded exec channel is separate from the user's interactive PTY. */
+  private sampleMetrics(sessionId: string): Promise<ServerMetrics> {
+    const s = this.connected(sessionId);
+    const state = s.metrics ??= {};
+    if (state.pending) return state.pending;
+    // ssh2 exposes the channel only after the exec request is acknowledged. If
+    // that reply never arrives, don't accumulate more unacknowledged channels.
+    if (state.opening) return Promise.reject(state.lastError ?? new Error('服务器尚未响应状态采集请求，请稍后重试。'));
+    if (state.lastAt !== undefined && performance.now() - state.lastAt < METRICS_CACHE_MS) {
+      if (state.lastError) return Promise.reject(state.lastError);
+      if (state.last) return Promise.resolve(state.last);
+    }
+    state.opening = true;
+    const request = new Promise<ServerMetrics>((resolve, reject) => {
+      let channel: ClientChannel | undefined;
+      let done = false, bytes = 0;
+      const chunks: Buffer[] = [];
+      const terminate = () => {
+        if (!channel) return;
+        try { channel.signal('TERM'); } catch { /* server may not support signals */ }
+        channel.destroy();
+      };
+      const finish = (error?: Error) => {
+        if (done) return;
+        done = true; clearTimeout(timer); state.cancel = undefined;
+        if (error) { state.lastError = error; state.lastAt = performance.now(); terminate(); reject(error); return; }
+        try {
+          if (s.closed) throw new Error('连接已断开，停止服务器状态采集。');
+          const parsed = parseMetricsSample(Buffer.concat(chunks).toString('utf8'), s.id, state.baseline);
+          state.baseline = parsed.baseline; state.last = parsed.metrics; state.lastError = undefined; state.lastAt = performance.now();
+          resolve(parsed.metrics);
+        } catch (error) { state.lastError = error instanceof Error ? error : new Error('无法解析服务器状态。'); state.lastAt = performance.now(); reject(state.lastError); }
+      };
+      const timer = setTimeout(() => finish(new Error('服务器状态采集超时，终端连接仍可继续使用。')), METRICS_TIMEOUT_MS);
+      timer.unref();
+      state.cancel = () => finish(new Error('连接已断开，停止服务器状态采集。'));
+      try {
+        s.client.exec(METRICS_COMMAND, { pty: false }, (error, stream) => {
+          state.opening = false;
+          if (error) { finish(new Error(`服务器不允许采集状态：${errorMessage(error)}`)); return; }
+          channel = stream;
+          channel.on('error', (error: Error) => finish(new Error(`服务器状态采集失败：${errorMessage(error)}`)));
+          if (done || s.closed) { terminate(); return; }
+          const receive = (data: Buffer, stdout: boolean) => {
+            if (done) return;
+            const chunk = Buffer.from(data); bytes += chunk.length;
+            if (bytes > METRICS_MAX_BYTES) { finish(new Error('服务器状态输出超过 1 MiB，已停止本次采集。')); return; }
+            if (stdout) chunks.push(chunk);
+          };
+          stream.on('data', (data: Buffer) => receive(data, true));
+          stream.stderr.on('data', (data: Buffer) => receive(data, false));
+          stream.on('close', (code: number | null | undefined) => finish(typeof code === 'number' && code !== 0 ? new Error(`服务器状态命令未成功执行（退出码 ${code}）。`) : undefined));
+        });
+      } catch (error) { state.opening = false; finish(new Error(`无法开始服务器状态采集：${errorMessage(error)}`)); }
+    });
+    state.pending = request;
+    void request.then(() => { if (state.pending === request) state.pending = undefined; }, () => { if (state.pending === request) state.pending = undefined; });
+    return request;
   }
 
   private async startSession(s: Session, input: WorkerConnect): Promise<void> {
@@ -502,6 +565,7 @@ export class SSHEngine {
   }
   private cleanup(s: Session): void {
     if (s.closed) return; this.flushOutput(s); s.closed = true; s.ready = false;
+    s.metrics?.cancel?.(); s.metrics = undefined;
     for (const [id, challenge] of this.challenges) if (challenge.sessionId === s.id) { this.challenges.delete(id); clearTimeout(challenge.timer); try { challenge.resolve(challenge.kind === 'host' ? false : []); } catch {} }
     for (const job of this.transfers.values()) if (job.transfer.sessionId === s.id && ['running', 'queued'].includes(job.transfer.status)) this.cancelTransfer(job.transfer.id);
     for (const [id, record] of this.tunnels) if (record.tunnel.sessionId === s.id) void this.closeTunnel(id).catch(() => {});

@@ -5,6 +5,10 @@ import type { CommandName } from '../shared/types';
 const minimumProfile = { name: '应用服务器', host: 'example.test', username: 'dev' };
 
 describe('IPC validation', () => {
+  it('only accepts a session identifier for read-only server monitoring', () => {
+    expect(validateCommand('metrics.sample', { sessionId: 'session-1', command: 'untrusted', interval: 0 })).toEqual({ sessionId: 'session-1' });
+    expect(() => validateCommand('metrics.sample', { sessionId: '' })).toThrow();
+  });
   it('normalizes safe profile defaults and removes untrusted persistence fields', () => {
     const profile = profileDraftSchema.parse({ ...minimumProfile, host: ' [2001:db8::1] ', createdAt: 'forged', hasPassword: true, arbitrary: 'ignored' });
     expect(profile).toMatchObject({ host: '2001:db8::1', port: 22, authType: 'password', keepaliveInterval: 15000, readyTimeout: 20000 });
