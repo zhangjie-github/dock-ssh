@@ -1,55 +1,78 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Ruler } from 'lucide-react';
-import './RemoteSizeDialog.css';
+import './RemoteFileMenu.css';
 
-export function RemoteFileMenu({ x, y, anchor, onInspect, onDismiss }: {
+export interface RemoteFileMenuItem {
+  id: string;
+  label: string;
+  icon: ReactNode;
+  onSelect: () => void;
+  separatorBefore?: boolean;
+  danger?: boolean;
+}
+
+export function RemoteFileMenu({ x, y, anchor, items, onDismiss }: {
   x: number;
   y: number;
   anchor: HTMLElement;
-  onInspect: () => void;
+  items: RemoteFileMenuItem[];
   onDismiss: () => void;
 }) {
   const menu = useRef<HTMLDivElement>(null);
-  const item = useRef<HTMLButtonElement>(null);
   const [position, setPosition] = useState({ left: x, top: y });
   useLayoutEffect(() => {
     const bounds = menu.current!.getBoundingClientRect();
     setPosition({ left: Math.max(8, Math.min(x, window.innerWidth - bounds.width - 8)), top: Math.max(8, Math.min(y, window.innerHeight - bounds.height - 8)) });
-    item.current?.focus({ preventScroll: true });
+    menu.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true });
   }, [x, y]);
   useEffect(() => {
-    const outside = (event: PointerEvent) => { if (!menu.current?.contains(event.target as Node)) onDismiss(); };
-    const focusOutside = (event: FocusEvent) => { if (!menu.current?.contains(event.target as Node)) onDismiss(); };
+    const outside = (event: PointerEvent | FocusEvent) => { if (!menu.current?.contains(event.target as Node)) onDismiss(); };
+    const restoreFocus = () => { if (anchor.isConnected) anchor.focus({ preventScroll: true }); };
     const key = (event: KeyboardEvent) => {
       if (!menu.current?.contains(document.activeElement)) return;
+      const buttons = [...menu.current.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopPropagation(); onDismiss();
-        if (anchor.isConnected) anchor.focus({ preventScroll: true });
+        restoreFocus();
       } else if (event.key === 'Tab') {
         onDismiss();
-        if (anchor.isConnected) anchor.focus({ preventScroll: true });
+        restoreFocus();
       } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
-        event.preventDefault(); item.current?.focus();
+        event.preventDefault(); event.stopPropagation();
+        const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        const index = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+        buttons[index]?.focus({ preventScroll: true });
+        buttons[index]?.scrollIntoView({ block: 'nearest' });
+      } else if (event.key === 'Enter') {
+        event.preventDefault(); event.stopPropagation();
+        (document.activeElement as HTMLButtonElement).click();
       }
     };
     const dismiss = () => onDismiss();
+    const scroll = (event: Event) => { if (!(event.target instanceof Node) || !menu.current?.contains(event.target)) onDismiss(); };
     document.addEventListener('pointerdown', outside, true);
-    document.addEventListener('focusin', focusOutside);
+    document.addEventListener('focusin', outside);
     document.addEventListener('keydown', key, true);
-    window.addEventListener('scroll', dismiss, true);
+    window.addEventListener('scroll', scroll, true);
     window.addEventListener('resize', dismiss);
     window.addEventListener('blur', dismiss);
     return () => {
       document.removeEventListener('pointerdown', outside, true);
-      document.removeEventListener('focusin', focusOutside);
+      document.removeEventListener('focusin', outside);
       document.removeEventListener('keydown', key, true);
-      window.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('scroll', scroll, true);
       window.removeEventListener('resize', dismiss);
       window.removeEventListener('blur', dismiss);
     };
   }, [onDismiss, anchor]);
-  return createPortal(<div ref={menu} role="menu" aria-label="远程文件操作" className="remote-file-menu" style={position} onContextMenu={event => event.preventDefault()}>
-    <button ref={item} type="button" role="menuitem" onClick={onInspect}><Ruler size={15} />查看大小</button>
+  return createPortal(<div ref={menu} role="menu" aria-label="远程文件操作" className="remote-file-menu" style={position} onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}>
+    {items.map(item => <Fragment key={item.id}>
+      {item.separatorBefore && <div className="remote-file-menu-separator" role="separator" />}
+      <button type="button" role="menuitem" tabIndex={-1} className={item.danger ? 'remote-file-menu-danger' : undefined} onClick={() => {
+        if (anchor.isConnected) anchor.focus({ preventScroll: true });
+        onDismiss();
+        item.onSelect();
+      }}>{item.icon}<span>{item.label}</span></button>
+    </Fragment>)}
   </div>, document.body);
 }

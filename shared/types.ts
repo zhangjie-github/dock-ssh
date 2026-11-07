@@ -16,6 +16,11 @@ export interface KnownHost { host: string; port: number; fingerprint: string; ad
 export interface Snapshot { profiles: Profile[]; settings: Settings; snippets: Snippet[]; workspace: Workspace; knownHosts: KnownHost[]; version: string; secureStorage: boolean }
 export type SessionStatus = 'connecting' | 'authenticating' | 'connected' | 'disconnected' | 'error';
 export interface RemoteFile { name: string; path: string; size: number; modified: number; mode: number; isDirectory: boolean; isSymlink: boolean }
+export interface RemoteFileProperties {
+  path: string; kind: 'file' | 'directory' | 'symlink' | 'other';
+  size: number | null; modified: number | null; accessed: number | null;
+  mode: number | null; uid: number | null; gid: number | null; linkTarget?: string;
+}
 export interface RemoteSizeResult {
   requestId: string; sessionId: string; path: string;
   kind: 'file' | 'directory' | 'symlink' | 'other';
@@ -60,6 +65,7 @@ export interface Commands {
   'session.logging': { args: { sessionId: string; enabled: boolean }; result: { path?: string } };
   'metrics.sample': { args: { sessionId: string }; result: ServerMetrics };
   'files.list': { args: { sessionId: string; path: string }; result: { path: string; files: RemoteFile[] } };
+  'files.properties': { args: { sessionId: string; path: string }; result: RemoteFileProperties };
   'files.size': { args: { sessionId: string; path: string; requestId: string }; result: RemoteSizeResult };
   'files.size.cancel': { args: { sessionId: string; requestId: string }; result: void };
   'files.mkdir': { args: { sessionId: string; path: string }; result: void };
@@ -90,7 +96,7 @@ export interface DockSSHBridge {
   invoke<K extends CommandName>(method: K, args: Commands[K]['args']): Promise<Commands[K]['result']>;
   subscribe(listener: (event: AppEvent) => void): () => void;
 }
-export const COMMANDS: CommandName[] = ['bootstrap','profile.save','profile.delete','profile.duplicate','session.connect','session.disconnect','session.input','session.resize','session.ack','session.trust','session.auth','session.logging','metrics.sample','files.list','files.size','files.size.cancel','files.mkdir','files.rename','files.delete','files.chmod','files.upload','files.download','transfer.cancel','transfer.retry','tunnel.open','tunnel.close','tunnel.list','settings.save','snippet.save','snippet.delete','workspace.save','config.export','config.import','config.importOpenSSH','hostkey.delete','dialog.privateKey','app.openDataFolder','app.confirmClose'];
+export const COMMANDS: CommandName[] = ['bootstrap','profile.save','profile.delete','profile.duplicate','session.connect','session.disconnect','session.input','session.resize','session.ack','session.trust','session.auth','session.logging','metrics.sample','files.list','files.properties','files.size','files.size.cancel','files.mkdir','files.rename','files.delete','files.chmod','files.upload','files.download','transfer.cancel','transfer.retry','tunnel.open','tunnel.close','tunnel.list','settings.save','snippet.save','snippet.delete','workspace.save','config.export','config.import','config.importOpenSSH','hostkey.delete','dialog.privateKey','app.openDataFolder','app.confirmClose'];
 export const DEFAULT_SETTINGS: Settings = { theme: 'dark', fontSize: 14, fontFamily: 'Cascadia Code, Consolas, monospace', scrollback: 10000, compact: false, confirmMultilinePaste: true };
 export const DEFAULT_WORKSPACE: Workspace = { profileIds: [], split: 'none', filesVisible: true };
 export interface WorkerConnect { sessionId: string; profile: Profile; credentials: Credentials; jump?: { profile: Profile; credentials: Credentials }; knownHosts: KnownHost[] }

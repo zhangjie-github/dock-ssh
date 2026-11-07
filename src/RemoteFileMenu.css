@@ -1,0 +1,9 @@
+.remote-file-menu { position: fixed; z-index: 2100; min-width: 196px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised); color: var(--text); box-shadow: var(--shadow); }
+.remote-file-menu > button { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 34px; padding: 8px 11px; border: 0; border-radius: 5px; background: transparent; color: var(--text); font-size: 12px; text-align: left; }
+.remote-file-menu > button > svg { color: var(--muted); flex: none; }
+.remote-file-menu > button > span { overflow-wrap: anywhere; }
+.remote-file-menu > button:hover, .remote-file-menu > button:focus-visible { background: var(--accent-soft); color: var(--accent); outline: none; }
+.remote-file-menu > button:hover > svg, .remote-file-menu > button:focus-visible > svg { color: currentColor; }
+.remote-file-menu-separator { height: 1px; margin: 5px 6px; background: var(--border); }
+.remote-file-menu > button.remote-file-menu-danger, .remote-file-menu > button.remote-file-menu-danger > svg { color: var(--red); }
+.remote-file-menu > button.remote-file-menu-danger:hover, .remote-file-menu > button.remote-file-menu-danger:focus-visible { background: color-mix(in srgb, var(--red) 11%, transparent); }

@@ -20,8 +20,4 @@
 .remote-size-incomplete p { margin-top: 2px; font-size: 11px; }
 .remote-size-issues { max-height: 150px; overflow: auto; padding-left: 17px; margin: 13px 0 0; font-size: 11px; line-height: 1.8; color: var(--muted); overflow-wrap: anywhere; }
 .remote-size-error { margin: 17px 0; }
-.remote-file-menu { position: fixed; z-index: 1200; min-width: 164px; max-width: calc(100vw - 16px); padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised); color: var(--text); box-shadow: var(--shadow); }
-.remote-file-menu > button { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 34px; padding: 8px 11px; border: 0; border-radius: 5px; background: transparent; color: var(--text); font-size: 12px; text-align: left; }
-.remote-file-menu > button > svg { color: var(--muted); flex: none; }
-.remote-file-menu > button:hover, .remote-file-menu > button:focus-visible { background: var(--accent-soft); color: var(--accent); }
 @media (max-width: 520px) { .remote-size-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

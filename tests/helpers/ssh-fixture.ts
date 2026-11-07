@@ -1,4 +1,4 @@
-import { Server, utils, type Connection, type SFTPWrapper, type ServerChannel, type ParsedKey } from 'ssh2';
+import { Server, utils, type Attributes, type Connection, type SFTPWrapper, type ServerChannel, type ParsedKey } from 'ssh2';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -17,6 +17,7 @@ export interface SSHFixtureOptions {
   keyboardAuth?: boolean; rejectSftp?: boolean; keyAuth?: boolean;
   metrics?: boolean; metricsMode?: MetricsMode;
   sftpPageSize?: number; sftpDenyPaths?: string[]; sftpHangPaths?: string[];
+  sftpAttributes?: Record<string, Partial<Attributes>>; sftpReadlinkDenyPaths?: string[];
 }
 
 /** Deterministic proc snapshots: five remote seconds, 40% CPU, 2 MB/s RX per step. */
@@ -163,7 +164,22 @@ function installSftp(sftp: SFTPWrapper, directory: string, options: SSHFixtureOp
     return false;
   };
   for (const event of ['STAT', 'LSTAT']) sftp.on(event, (id: number, remote: string) => {
-    if (!blocked(id, remote)) run(id, async () => sftp.attrs(id, attrs(await (event === 'LSTAT' ? fs.lstat : fs.stat)(local(remote)))));
+    if (!blocked(id, remote)) run(id, async () => {
+      const stat = await (event === 'LSTAT' ? fs.lstat : fs.stat)(local(remote));
+      sftp.attrs(id, (options.sftpAttributes?.[remote] ?? attrs(stat)) as Attributes);
+    });
+  });
+  sftp.on('READLINK', (id: number, remote: string) => {
+    if (blocked(id, remote)) return;
+    if (options.sftpReadlinkDenyPaths?.includes(remote)) { sftp.status(id, status.PERMISSION_DENIED); return; }
+    run(id, async () => {
+      let target = await fs.readlink(local(remote));
+      // Windows junctions store absolute local paths; expose the fixture's remote namespace.
+      if (path.isAbsolute(target) && (target === directory || target.startsWith(directory + path.sep))) {
+        target = '/' + path.relative(directory, target).split(path.sep).join('/');
+      }
+      sftp.name(id, [{ filename: target, longname: '', attrs: {} as Attributes }]);
+    });
   });
   sftp.on('OPENDIR', (id: number, remote: string) => {
     if (!blocked(id, remote)) run(id, async () => { await fs.readdir(local(remote)); const handle = String(next++); dirs.set(handle, { path: local(remote), offset: 0 }); sftp.handle(id, Buffer.from(handle)); });

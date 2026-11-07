@@ -5,6 +5,11 @@ import type { CommandName } from '../shared/types';
 const minimumProfile = { name: '应用服务器', host: 'example.test', username: 'dev' };
 
 describe('IPC validation', () => {
+  it('limits remote property reads to a session and literal path', () => {
+    const request = { sessionId: 'session-1', path: "/tmp/name ' $(test)" };
+    expect(validateCommand('files.properties', { ...request, followLinks: true, command: 'ignored' })).toEqual(request);
+    expect(() => validateCommand('files.properties', { ...request, path: '/bad\0path' })).toThrow();
+  });
   it('validates read-only file-size requests and scopes cancellation to a session and request', () => {
     const request = { sessionId: 'session-1', requestId: 'size-1', path: "/tmp/目录 ' $(test)" };
     expect(validateCommand('files.size', { ...request, command: 'untrusted', followSymlinks: true })).toEqual(request);

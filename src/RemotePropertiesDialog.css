@@ -1,0 +1,15 @@
+.remote-properties-identity { display: flex; align-items: center; gap: 13px; margin-bottom: 20px; }
+.remote-properties-identity > div { min-width: 0; }
+.remote-properties-identity strong { display: block; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.remote-properties-identity div > span { display: block; margin-top: 4px; font-size: 11px; color: var(--muted); }
+.remote-properties-loading { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 150px; color: var(--muted); font-size: 12px; }
+.remote-properties-loading svg { color: var(--accent); }
+.remote-properties-fields { margin: 0; padding: 4px 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--field); }
+.remote-properties-fields > div { display: grid; grid-template-columns: 86px minmax(0, 1fr); gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--border); font-size: 12px; line-height: 1.6; }
+.remote-properties-fields > div:last-child { border-bottom: 0; }
+.remote-properties-fields dt { color: var(--muted); }
+.remote-properties-fields dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.remote-properties-fields code { font-size: 11px; }
+.remote-properties-fields small { color: var(--muted); font-size: 11px; }
+.remote-properties-note { color: var(--muted); font-size: 11px; line-height: 1.8; margin-top: 15px; }
+@media (max-width: 420px) { .remote-properties-fields > div { grid-template-columns: 1fr; gap: 2px; } }

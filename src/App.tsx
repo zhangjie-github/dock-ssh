@@ -12,6 +12,7 @@ import { SettingsDialog, SnippetDialog, SnippetParametersDialog, TunnelDialog } 
 import { TerminalView } from './TerminalView';
 import { ServerMetricsPanel } from './ServerMetricsPanel';
 import { commandParameters } from './commandTemplate';
+import { buildRemoteCdCommand } from './remotePathCommand';
 import { pushTerminalData, releaseTerminal } from './terminalBus';
 type Tab = {
     id: string;
@@ -45,6 +46,8 @@ export default function App() {
         resolve: (result: Credentials | null) => void;
     } | null>(null);
     const [command, setCommand] = useState(''), [composerOpen, setComposerOpen] = useState(false), [broadcast, setBroadcast] = useState(false), [targets, setTargets] = useState<string[]>([]);
+    const [directoryCommand, setDirectoryCommand] = useState<{ sessionId: string; path: string } | null>(null);
+    const commandInput = useRef<HTMLTextAreaElement>(null);
     const [toast, setToast] = useState(''), [helpOpen, setHelpOpen] = useState(false), [contextProfile, setContextProfile] = useState<string | null>(null);
     const pendingStates = useRef(new Map<string, Extract<AppEvent, {
         type: 'session-state';
@@ -60,6 +63,13 @@ export default function App() {
     const notify = useCallback((message: string) => { setToast(message); window.dispatchEvent(new CustomEvent('dockssh-notice', { detail: message })); if (toastTimer.current)
         clearTimeout(toastTimer.current); toastTimer.current = setTimeout(() => setToast(''), 7000); }, []);
     const refresh = useCallback(async () => { const data = await invoke('bootstrap', undefined); setSnapshot(data); return data; }, []);
+    useEffect(() => {
+        if (directoryCommand && directoryCommand.sessionId !== activeId) {
+            setDirectoryCommand(null);
+            setCommand('');
+        }
+    }, [activeId, directoryCommand]);
+    useEffect(() => { if (directoryCommand && composerOpen) commandInput.current?.focus(); }, [directoryCommand, composerOpen]);
     useEffect(() => {
         const unsub = window.dockssh?.subscribe(event => {
             if (event.type === 'app-close-requested') {
@@ -166,7 +176,25 @@ export default function App() {
     async function input(id: string, data: string) { for (const chunk of inputChunks(data))
         await invoke('session.input', { sessionId: id, data: chunk }); }
     function terminalInput(id: string, data: string) { void input(id, data).catch(err => notify(errorMessage(err))); }
-    async function sendCommand() { const ids = broadcast ? targets.filter(id => connected.some(t => t.id === id)) : active?.status === 'connected' ? [active.id] : []; if (!ids.length) {
+    function enterDirectory(sessionId: string, path: string) {
+        if (sessionId !== activeId || !sessionRef.current.some(s => s.id === sessionId && s.status === 'connected')) {
+            notify('原会话已切换或断开，请在当前会话重新选择目录。');
+            return;
+        }
+        try {
+            setCommand(buildRemoteCdCommand(path));
+            setDirectoryCommand({ sessionId, path });
+            setBroadcast(false);
+            setTargets([]);
+            setComposerOpen(true);
+        } catch (err) { notify(errorMessage(err)); }
+    }
+    async function sendCommand() {
+        if (directoryCommand && (directoryCommand.sessionId !== activeId || !sessionRef.current.some(s => s.id === directoryCommand.sessionId && s.status === 'connected'))) {
+            notify('原会话已切换或断开，请重新选择目录。');
+            return;
+        }
+        const ids = directoryCommand ? [directoryCommand.sessionId] : broadcast ? targets.filter(id => connected.some(t => t.id === id)) : active?.status === 'connected' ? [active.id] : []; if (!ids.length) {
         notify(broadcast ? '请先选择广播目标会话。' : '请先连接服务器。');
         return;
     } if (!command.trim())
@@ -233,10 +261,10 @@ export default function App() {
           {tab.status !== 'connected' && <div className={`connection-banner ${tab.status === 'error' ? 'is-error' : ''}`}>{tab.status === 'connecting' || tab.status === 'authenticating' ? <LoaderCircle size={16} className="spin"/> : <Unplug size={16}/>}<div><strong>{stateLabels[tab.status]}</strong><span>{tab.message ?? (tab.status === 'connecting' ? '正在建立加密连接…' : tab.status === 'authenticating' ? '请完成身份认证' : '终端记录已保留，可以重新连接。')}</span></div>{(tab.status === 'error' || tab.status === 'disconnected') && <button className="button small" onClick={() => void reconnect(tab)}><RefreshCw size={14}/>重新连接</button>}{(tab.status === 'connecting' || tab.status === 'authenticating') && <button className="button small" onClick={() => void invoke('session.disconnect', { sessionId: tab.id }).catch(err => notify(errorMessage(err)))}>取消</button>}</div>}
         </section>;
             })}{secondary && <div className="split-resizer" role="separator" aria-label="调整终端分屏比例" aria-orientation={split === 'vertical' ? 'horizontal' : 'vertical'} aria-valuemin={20} aria-valuemax={80} aria-valuenow={Math.round(splitRatio * 100)} tabIndex={0} style={{ order: firstPaneIndex * 2 + 1 }} onPointerDown={event => { event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); resizeSplit(event); }} onPointerMove={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) resizeSplit(event); }} onPointerUp={event => event.currentTarget.releasePointerCapture(event.pointerId)} onDoubleClick={() => setSplitRatio(0.5)} onKeyDown={event => { if (['ArrowLeft','ArrowUp','ArrowRight','ArrowDown','Home','End'].includes(event.key)) { event.preventDefault(); setSplitRatio(ratio => event.key === 'Home' ? 0.2 : event.key === 'End' ? 0.8 : Math.min(0.8, Math.max(0.2, ratio + (event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -0.05 : 0.05)))); } }}/>}</div></>}
-        <div className="snippet-bar"><button className={`snippet-toggle ${composerOpen ? 'selected' : ''}`} onClick={() => setComposerOpen(v => !v)}><Zap size={14}/>命令编辑</button><div className="snippet-chips">{(snapshot?.snippets ?? []).map(s => <button key={s.id} title={s.command} onClick={() => { if (commandParameters(s.command).length) setParameterSnippet(s); else { setCommand(s.command); setComposerOpen(true); } }}>{s.name}</button>)}</div><button className="icon-button" title="管理快捷命令" onClick={() => setSnippetsOpen(true)}><Settings2 size={14}/></button></div>
-        {composerOpen && <div className={`command-composer ${broadcast ? 'broadcast-on' : ''}`}><div className="composer-heading"><span><Zap size={14}/>{broadcast ? '广播到指定会话' : '发送到当前会话'}</span><label className="check"><input type="checkbox" checked={broadcast} onChange={e => { setBroadcast(e.target.checked); setTargets([]); }}/><Radio size={14}/>多会话广播</label></div>{broadcast && <div className="broadcast-targets">{connected.length === 0 ? <span>暂无已连接会话</span> : connected.map(t => <label className="check" key={t.id}><input type="checkbox" checked={targets.includes(t.id)} onChange={e => setTargets(ids => e.target.checked ? [...ids, t.id] : ids.filter(id => id !== t.id))}/>{t.name}<small>{t.host}</small></label>)}</div>}<div className="composer-input"><textarea aria-label="待发送命令" placeholder="在这里编辑命令，确认后发送…" rows={2} value={command} onChange={e => setCommand(e.target.value)}/><button className="button primary" disabled={!command.trim() || connected.length === 0} onClick={() => void sendCommand()}><Play size={14}/>发送{broadcast ? ` (${targets.length})` : ''}</button></div></div>}
+        <div className="snippet-bar"><button className={`snippet-toggle ${composerOpen ? 'selected' : ''}`} onClick={() => setComposerOpen(v => !v)}><Zap size={14}/>命令编辑</button><div className="snippet-chips">{(snapshot?.snippets ?? []).map(s => <button key={s.id} title={s.command} onClick={() => { if (commandParameters(s.command).length) setParameterSnippet(s); else { setDirectoryCommand(null); setCommand(s.command); setComposerOpen(true); } }}>{s.name}</button>)}</div><button className="icon-button" title="管理快捷命令" onClick={() => setSnippetsOpen(true)}><Settings2 size={14}/></button></div>
+        {composerOpen && <div className={`command-composer ${broadcast ? 'broadcast-on' : ''}`}><div className="composer-heading"><span><Zap size={14}/>{directoryCommand ? '进入目录 · 仅当前会话' : broadcast ? '广播到指定会话' : '发送到当前会话'}</span><label className="check"><input type="checkbox" checked={broadcast} disabled={!!directoryCommand} onChange={e => { setBroadcast(e.target.checked); setTargets([]); }}/><Radio size={14}/>多会话广播</label></div>{directoryCommand && <div className="directory-command-hint"><span>确认终端处于命令提示符后发送；切换会话会清空此命令。</span><button className="icon-button" aria-label="清除目录命令" title="清除目录命令" onClick={() => { setDirectoryCommand(null); setCommand(''); }}><X size={13}/></button></div>}{broadcast && <div className="broadcast-targets">{connected.length === 0 ? <span>暂无已连接会话</span> : connected.map(t => <label className="check" key={t.id}><input type="checkbox" checked={targets.includes(t.id)} onChange={e => setTargets(ids => e.target.checked ? [...ids, t.id] : ids.filter(id => id !== t.id))}/>{t.name}<small>{t.host}</small></label>)}</div>}<div className="composer-input"><textarea ref={commandInput} aria-label="待发送命令" placeholder="在这里编辑命令，确认后发送…" rows={2} value={command} onChange={e => setCommand(e.target.value)}/><button className="button primary" disabled={!command.trim() || (directoryCommand ? directoryCommand.sessionId !== activeId || active?.status !== 'connected' : connected.length === 0)} onClick={() => void sendCommand()}><Play size={14}/>发送{broadcast ? ` (${targets.length})` : ''}</button></div></div>}
       </main>
-      {filesVisible && <FilesPanel key={activeId || 'none'} sessionId={activeId || undefined} connected={active?.status === 'connected'} refreshKey={fileRefresh} onError={notify} onClose={() => setFilesVisible(false)}/>}
+      {filesVisible && <FilesPanel key={activeId || 'none'} sessionId={activeId || undefined} connected={active?.status === 'connected'} refreshKey={fileRefresh} onError={notify} onClose={() => setFilesVisible(false)} onEnterDirectory={enterDirectory}/>}
     </div>
     {transfersOpen && <TransferTray transfers={transfers} onError={notify} onClose={() => setTransfersOpen(false)}/>}
     <footer className="status-bar"><span><span className={`tiny-dot ${connected.length ? 'online' : ''}`}/>{connected.length} 个会话已连接</span>{active && <><span>{active.status === 'connected' ? 'SSH2 · UTF-8' : stateLabels[active.status]}</span>{active.logging && <span className="logging-indicator"><span />日志记录中</span>}</>}<span className="status-spacer"/>{broadcast && <span className="broadcast-indicator"><Radio size={12}/>广播已启用 · {targets.length} 个目标</span>}<button onClick={() => setTransfersOpen(v => !v)}><ArrowDownToLine size={13}/>传输{runningTransfers ? ` (${runningTransfers})` : ''}</button><span className="version">v{snapshot?.version ?? '0.1.0'}</span></footer>
@@ -244,7 +272,7 @@ export default function App() {
     {profileEditor && <ProfileDialog initial={profileEditor} profiles={profiles} secureStorage={snapshot?.secureStorage ?? false} onClose={() => setProfileEditor(null)} onSave={saveProfile}/>}
     {settingsOpen && <SettingsDialog settings={settings} knownHosts={snapshot?.knownHosts ?? []} onClose={() => setSettingsOpen(false)} onError={notify} onRefresh={async () => { await refresh(); }} onSave={async (value) => { const saved = await invoke('settings.save', value); setSnapshot(s => s ? { ...s, settings: saved } : s); setSettingsOpen(false); }}/>}
     {snippetsOpen && <SnippetDialog snippets={snapshot?.snippets ?? []} onChanged={async () => { await refresh(); }} onClose={() => setSnippetsOpen(false)} onError={notify}/>}
-    {parameterSnippet && <SnippetParametersDialog snippet={parameterSnippet} onClose={() => setParameterSnippet(null)} onApply={command => { setCommand(command); setComposerOpen(true); setParameterSnippet(null); }}/>}
+    {parameterSnippet && <SnippetParametersDialog snippet={parameterSnippet} onClose={() => setParameterSnippet(null)} onApply={command => { setDirectoryCommand(null); setCommand(command); setComposerOpen(true); setParameterSnippet(null); }}/>}
     {tunnelSession && <TunnelDialog sessionId={tunnelSession} onClose={() => setTunnelSession(null)} onError={notify}/>}
     {credentialRequest && <CredentialDialog profile={credentialRequest.profile} onSubmit={result => { credentialRequest.resolve(result); setCredentialRequest(null); }}/>}
     {challenge && <ChallengeDialog key={challenge.challengeId} challenge={challenge} onClose={() => setChallenges(list => list.filter(item => item.challengeId !== challenge.challengeId))} onError={notify}/>}

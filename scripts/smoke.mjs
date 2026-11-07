@@ -1,7 +1,7 @@
 import { _electron as electron } from 'playwright';
 import electronPath from 'electron';
 import { build } from 'esbuild';
-import { mkdir, writeFile, readFile, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, writeFile, readFile, mkdtemp, rm, stat } from 'node:fs/promises';
 import { resolve, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
@@ -25,6 +25,8 @@ const measuredFiles = [
 const measuredDirectoryBytes = measuredFiles.reduce((sum, [, contents]) => sum + contents.length, 0);
 await mkdir(join(fixture.directory, 'measure-dir', 'nested'), { recursive: true });
 for (const [name, contents] of measuredFiles) await writeFile(join(fixture.directory, 'measure-dir', name), contents);
+const terminalDirectory = "menu's space";
+await mkdir(join(fixture.directory, terminalDirectory));
 const env = { ...process.env, DOCKSSH_USER_DATA: userData, DOCKSSH_SMOKE: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.DOCKSSH_DEV_URL;
@@ -81,6 +83,26 @@ try {
 
   // File sizes come from the real SFTP fixture, including nested/hidden files.
   const fileMenu = page.getByRole('menu', { name: '远程文件操作', exact: true });
+  const fileList = page.getByLabel('远程文件列表', { exact: true });
+  const fileRow = name => page.locator('.file-list[aria-busy="false"] .file-row').filter({ has: page.getByText(name, { exact: true }) });
+  const openBackgroundMenu = async () => {
+    await page.waitForFunction(() => document.querySelector('.file-list')?.getAttribute('aria-busy') === 'false');
+    const bounds = await fileList.boundingBox();
+    assert.ok(bounds);
+    await fileList.click({ button: 'right', position: { x: bounds.width - 8, y: bounds.height - 8 } });
+    await fileMenu.waitFor();
+  };
+  const expectMenuItems = async (present, absent = []) => {
+    for (const name of present) assert.equal(await fileMenu.getByRole('menuitem', { name, exact: true }).isVisible(), true, `Missing menu action: ${name}`);
+    for (const name of absent) assert.equal(await fileMenu.getByRole('menuitem', { name, exact: true }).count(), 0, `Unexpected menu action: ${name}`);
+  };
+  const expectMenuInViewport = async () => {
+    const bounds = await fileMenu.boundingBox();
+    const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+    assert.ok(bounds && bounds.x >= 0 && bounds.y >= 0
+      && bounds.x + bounds.width <= viewport.width + 1
+      && bounds.y + bounds.height <= viewport.height + 1, 'The file context menu must stay inside the viewport');
+  };
   const sizeDialog = page.getByRole('dialog', { name: '查看大小', exact: true });
   const expectSize = async (bytes, files, directories) => {
     await page.waitForFunction(expected => {
@@ -101,12 +123,10 @@ try {
   assert.ok(rowBounds);
   await helloRow.click({ button: 'right', position: { x: rowBounds.width - 3, y: rowBounds.height - 3 } });
   await fileMenu.waitFor();
-  const menuBounds = await fileMenu.boundingBox();
-  const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
-  assert.ok(menuBounds && menuBounds.x >= 0 && menuBounds.y >= 0
-    && menuBounds.x + menuBounds.width <= viewport.width + 1
-    && menuBounds.y + menuBounds.height <= viewport.height + 1, 'The file context menu must stay inside the viewport');
+  await expectMenuInViewport();
+  await expectMenuItems(['下载', '复制名称', '复制完整路径', '重命名', '查看大小', '属性', '修改权限', '删除'], ['打开目录', '上传到此目录']);
   await page.screenshot({ path: join(output, 'file-size-menu.png') });
+  await page.screenshot({ path: join(output, 'file-menu.png') });
   await fileMenu.getByRole('menuitem', { name: '查看大小', exact: true }).click();
   await sizeDialog.waitFor();
   await expectSize(Buffer.byteLength(helloContent));
@@ -121,6 +141,9 @@ try {
   await page.keyboard.press('Escape');
   await fileMenu.waitFor({ state: 'hidden' });
   await measuredRow.click({ button: 'right' });
+  await expectMenuItems(['打开目录', '上传到此目录', '复制名称', '复制完整路径', '重命名', '查看大小', '属性', '修改权限', '在终端进入此目录', '删除'], ['下载']);
+  await expectMenuInViewport();
+  await page.screenshot({ path: join(output, 'directory-menu.png') });
   await fileMenu.getByRole('menuitem', { name: '查看大小', exact: true }).click();
   await expectSize(measuredDirectoryBytes, measuredFiles.length, 1);
   assert.equal(await sizeDialog.getByText('measure-dir', { exact: true }).isVisible(), true);
@@ -135,7 +158,89 @@ try {
   await sizeDialog.getByRole('button', { name: '关闭', exact: true }).click();
   await sizeDialog.waitFor({ state: 'hidden' });
 
-  // File dialogs are replaced only in this test process; actual main/worker transfer code runs.
+  // The clipboard boundary is stubbed to preserve the user's multi-format clipboard.
+  // Real menu handlers must still supply the exact selected name/path to this API.
+  await page.evaluate(() => {
+    window.__copiedText = null;
+    Object.defineProperty(navigator.clipboard, 'writeText', { configurable: true, value: async text => { window.__copiedText = text; } });
+  });
+  await helloRow.click({ button: 'right' });
+  const menuItems = fileMenu.getByRole('menuitem');
+  await page.keyboard.press('End');
+  assert.equal(await menuItems.last().evaluate(element => element === document.activeElement), true);
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await menuItems.first().evaluate(element => element === document.activeElement), true);
+  await page.keyboard.press('ArrowUp');
+  assert.equal(await menuItems.last().evaluate(element => element === document.activeElement), true);
+  await page.keyboard.press('Home');
+  assert.equal(await menuItems.first().evaluate(element => element === document.activeElement), true);
+  const copyNameIndex = (await menuItems.allTextContents()).findIndex(text => text.trim() === '复制名称');
+  assert.ok(copyNameIndex >= 0);
+  for (let i = 0; i < copyNameIndex; i++) await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await fileMenu.waitFor({ state: 'hidden' });
+  assert.equal(await page.evaluate(() => window.__copiedText), 'hello.txt');
+  await helloRow.click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '复制完整路径', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.__copiedText), '/hello.txt');
+  await helloRow.click({ button: 'right' });
+  await page.keyboard.press('Tab');
+  await fileMenu.waitFor({ state: 'hidden' });
+
+  // Opening properties must request fresh metadata, even while the list is stale.
+  const updatedHello = `${helloContent}Metadata changed after the directory was listed.\n`;
+  await writeFile(join(fixture.directory, 'hello.txt'), updatedHello);
+  await helloRow.click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '属性', exact: true }).click();
+  const propertiesDialog = page.getByRole('dialog', { name: '文件属性', exact: true });
+  await propertiesDialog.locator('[data-properties-state="ready"]').waitFor();
+  assert.equal(await propertiesDialog.locator('[data-property="path"]').innerText(), '/hello.txt');
+  assert.equal(await propertiesDialog.locator('[data-property="size"]').getAttribute('data-size-bytes'), String(Buffer.byteLength(updatedHello)));
+  for (const property of ['kind', 'modified', 'accessed', 'mode', 'uid', 'gid']) assert.ok((await propertiesDialog.locator(`[data-property="${property}"]`).innerText()).trim());
+  await page.screenshot({ path: join(output, 'file-properties.png') });
+  await propertiesDialog.getByRole('button', { name: '关闭', exact: true }).click();
+  await measuredRow.click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '属性', exact: true }).click();
+  await propertiesDialog.locator('[data-properties-state="ready"]').waitFor();
+  assert.match(await propertiesDialog.locator('[data-property="size"]').innerText(), /查看大小/);
+  await propertiesDialog.getByRole('button', { name: '关闭', exact: true }).click();
+
+  // A background menu must use the current directory, not the preceding selection.
+  await helloRow.click();
+  await openBackgroundMenu();
+  await expectMenuItems(['上传到此目录', '新建文件夹', '刷新', '复制完整路径', '在终端进入此目录'], ['下载', '打开目录', '复制名称', '重命名', '修改权限', '删除']);
+  await expectMenuInViewport();
+  await page.screenshot({ path: join(output, 'background-menu.png') });
+  await fileMenu.getByRole('menuitem', { name: '复制完整路径', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.__copiedText), '/');
+  await openBackgroundMenu();
+  await fileMenu.getByRole('menuitem', { name: '新建文件夹', exact: true }).click();
+  const mkdirDialog = page.getByRole('dialog', { name: '新建远程文件夹', exact: true });
+  await mkdirDialog.getByLabel('名称', { exact: true }).fill('background-created');
+  await mkdirDialog.getByRole('button', { name: '保存', exact: true }).click();
+  await fileRow('background-created').waitFor();
+  assert.equal((await stat(join(fixture.directory, 'background-created'))).isDirectory(), true);
+  await writeFile(join(fixture.directory, 'refresh-visible.txt'), 'created outside the visible listing\n');
+  assert.equal(await fileRow('refresh-visible.txt').count(), 0);
+  await openBackgroundMenu();
+  await fileMenu.getByRole('menuitem', { name: '刷新', exact: true }).click();
+  await fileRow('refresh-visible.txt').waitFor();
+
+  await fileRow('smoke-folder').click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '打开目录', exact: true }).click();
+  await page.getByText('这个目录是空的', { exact: true }).waitFor();
+  await openBackgroundMenu();
+  await fileMenu.getByRole('menuitem', { name: '新建文件夹', exact: true }).click();
+  await mkdirDialog.getByLabel('名称', { exact: true }).fill('child-created');
+  await mkdirDialog.getByRole('button', { name: '保存', exact: true }).click();
+  await mkdirDialog.waitFor({ state: 'hidden' });
+  assert.equal((await stat(join(fixture.directory, 'smoke-folder', 'child-created'))).isDirectory(), true);
+  await assert.rejects(stat(join(fixture.directory, 'child-created')), { code: 'ENOENT' });
+  await fileRow('child-created').waitFor();
+  await page.getByTitle('上一级', { exact: true }).click();
+  await fileRow('smoke-folder').waitFor();
+
+  // Only native file dialogs are stubbed; menu, IPC, worker and SFTP transfers run normally.
   const uploadFile = join(userData, 'upload.txt');
   const downloadFile = join(userData, 'download.txt');
   await writeFile(uploadFile, 'DockSSH end-to-end transfer\n中文\n');
@@ -143,11 +248,61 @@ try {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [paths.uploadFile] });
     dialog.showSaveDialog = async () => ({ canceled: false, filePath: paths.downloadFile });
   }, { uploadFile, downloadFile });
-  const uploads = await page.evaluate(id => window.dockssh.invoke('files.upload', { sessionId: id, remotePath: '/' }), sessionId);
-  await page.waitForFunction(id => window.__smokeEvents.some(e => e.type === 'transfer' && e.transfer.id === id && e.transfer.status === 'completed'), uploads[0].id, { timeout: 20000 });
-  const download = await page.evaluate(id => window.dockssh.invoke('files.download', { sessionId: id, remotePath: '/upload.txt', name: 'upload.txt' }), sessionId);
-  await page.waitForFunction(id => window.__smokeEvents.some(e => e.type === 'transfer' && e.transfer.id === id && e.transfer.status === 'completed'), download.id, { timeout: 20000 });
+  await fileRow('smoke-folder').click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '上传到此目录', exact: true }).click();
+  await page.waitForFunction(() => window.__smokeEvents.some(e => e.type === 'transfer' && e.transfer.direction === 'upload' && e.transfer.remotePath === '/smoke-folder/upload.txt' && e.transfer.status === 'completed'), undefined, { timeout: 20000 });
+  assert.equal(await readFile(join(fixture.directory, 'smoke-folder', 'upload.txt'), 'utf8'), await readFile(uploadFile, 'utf8'));
+  await assert.rejects(stat(join(fixture.directory, 'upload.txt')), { code: 'ENOENT' });
+  await fileRow('smoke-folder').click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '打开目录', exact: true }).click();
+  await fileRow('upload.txt').waitFor();
+  assert.equal(await page.getByLabel('远程路径', { exact: true }).inputValue(), '/smoke-folder');
+  await fileRow('upload.txt').click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '下载', exact: true }).click();
+  await page.waitForFunction(() => window.__smokeEvents.some(e => e.type === 'transfer' && e.transfer.direction === 'download' && e.transfer.remotePath === '/smoke-folder/upload.txt' && e.transfer.status === 'completed'), undefined, { timeout: 20000 });
   assert.equal(await readFile(downloadFile, 'utf8'), await readFile(uploadFile, 'utf8'));
+
+  await fileRow('upload.txt').click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '重命名', exact: true }).click();
+  const renameDialog = page.getByRole('dialog', { name: '重命名', exact: true });
+  assert.equal(await renameDialog.getByLabel('名称', { exact: true }).inputValue(), 'upload.txt');
+  await renameDialog.getByLabel('名称', { exact: true }).fill('renamed-upload.txt');
+  await renameDialog.getByRole('button', { name: '保存', exact: true }).click();
+  await fileRow('renamed-upload.txt').waitFor();
+  assert.equal(await readFile(join(fixture.directory, 'smoke-folder', 'renamed-upload.txt'), 'utf8'), await readFile(uploadFile, 'utf8'));
+  await assert.rejects(stat(join(fixture.directory, 'smoke-folder', 'upload.txt')), { code: 'ENOENT' });
+  const chmodDialog = page.getByRole('dialog', { name: '修改文件权限', exact: true });
+  for (const mode of ['444', '644']) {
+    await fileRow('renamed-upload.txt').click({ button: 'right' });
+    await fileMenu.getByRole('menuitem', { name: '修改权限', exact: true }).click();
+    await chmodDialog.getByLabel('八进制权限（例如 644、755）', { exact: true }).fill(mode);
+    await chmodDialog.getByRole('button', { name: '保存', exact: true }).click();
+    await chmodDialog.waitFor({ state: 'hidden' });
+    assert.equal(((await stat(join(fixture.directory, 'smoke-folder', 'renamed-upload.txt'))).mode & 0o222) === 0, mode === '444', 'Permissions must reach the SFTP server');
+  }
+  const deleteDialog = page.getByRole('dialog', { name: '删除远程文件', exact: true });
+  await fileRow('renamed-upload.txt').click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '删除', exact: true }).click();
+  await deleteDialog.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await readFile(join(fixture.directory, 'smoke-folder', 'renamed-upload.txt'), 'utf8'), await readFile(uploadFile, 'utf8'));
+  await fileRow('renamed-upload.txt').click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '删除', exact: true }).click();
+  await deleteDialog.getByRole('button', { name: '确认删除', exact: true }).click();
+  await fileRow('renamed-upload.txt').waitFor({ state: 'hidden' });
+  await assert.rejects(stat(join(fixture.directory, 'smoke-folder', 'renamed-upload.txt')), { code: 'ENOENT' });
+  await fileRow('child-created').click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '删除', exact: true }).click();
+  assert.match(await deleteDialog.innerText(), /只删除空目录/);
+  await deleteDialog.getByRole('button', { name: '确认删除', exact: true }).click();
+  await fileRow('child-created').waitFor({ state: 'hidden' });
+  await assert.rejects(stat(join(fixture.directory, 'smoke-folder', 'child-created')), { code: 'ENOENT' });
+  await fileList.focus();
+  await page.keyboard.press('Shift+F10');
+  await fileMenu.waitFor();
+  await fileMenu.getByRole('menuitem', { name: '复制完整路径', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.__copiedText), '/smoke-folder');
+  await page.getByTitle('上一级', { exact: true }).click();
+  await fileRow('hello.txt').waitFor();
   await page.locator('.profile-main').first().dblclick();
   if (!initial.secureStorage) {
     const authDialog = page.getByRole('dialog', { name: '输入连接凭据' });
@@ -157,6 +312,38 @@ try {
   const secondSessionId = await page.evaluate(() => window.__smokeEvents.filter(e => e.type === 'session-state' && e.status === 'connected').at(-1).sessionId);
   assert.equal(await monitor.getAttribute('data-session-id'), secondSessionId);
   await page.waitForFunction(() => document.querySelector('[aria-label="CPU使用率"]')?.getAttribute('aria-valuenow') === '40', undefined, { timeout: 15000 });
+
+  // Enter-directory prepares one safely quoted command; it must not type or broadcast it.
+  await fileRow(terminalDirectory).waitFor();
+  await page.getByRole('button', { name: '命令编辑', exact: true }).click();
+  const commandEditor = page.getByLabel('待发送命令', { exact: true });
+  await commandEditor.fill('previous command must be replaced');
+  const broadcastCheckbox = page.getByLabel('多会话广播', { exact: true });
+  await broadcastCheckbox.check();
+  const broadcastTargets = page.locator('.broadcast-targets input[type="checkbox"]');
+  assert.equal(await broadcastTargets.count(), 2);
+  for (const target of await broadcastTargets.all()) await target.check();
+  const beforeDirectoryInputs = fixture.terminalInputs.join('');
+  await fileRow(terminalDirectory).click({ button: 'right' });
+  await fileMenu.getByRole('menuitem', { name: '在终端进入此目录', exact: true }).click();
+  const expectedCd = "cd -- '/menu'\\''s space'";
+  assert.equal(await commandEditor.inputValue(), expectedCd);
+  assert.equal(await broadcastCheckbox.isChecked(), false);
+  assert.equal(await broadcastCheckbox.isDisabled(), true, 'A prepared directory command must stay bound to one session');
+  assert.equal(fixture.terminalInputs.join(''), beforeDirectoryInputs, 'Preparing a directory command must not type into an interactive shell');
+  const terminalEventStart = await page.evaluate(() => window.__smokeEvents.length);
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.waitForFunction(({ sessionId: id, start, expected }) => window.__smokeEvents.slice(start).filter(event => event.type === 'terminal-data' && event.sessionId === id).map(event => atob(event.data)).join('').includes(expected), { sessionId: secondSessionId, start: terminalEventStart, expected: `${expectedCd}\r` });
+  const otherSessionEcho = await page.evaluate(({ sessionId: id, start }) => window.__smokeEvents.slice(start).filter(event => event.type === 'terminal-data' && event.sessionId !== id).map(event => atob(event.data)).join(''), { sessionId: secondSessionId, start: terminalEventStart });
+  assert.equal(otherSessionEcho.includes(expectedCd), false, 'The directory command must only reach its selected session');
+  assert.equal(fixture.terminalInputs.join('').slice(beforeDirectoryInputs.length), `${expectedCd}\r`, 'The directory action must not emit control characters or extra shell input');
+  await page.getByRole('tablist', { name: 'SSH 会话', exact: true }).getByRole('tab').first().click();
+  assert.equal(await commandEditor.inputValue(), '', 'Changing session must clear a pending directory command');
+  assert.equal(await broadcastCheckbox.isDisabled(), false);
+  assert.equal(await page.getByRole('button', { name: '发送', exact: true }).isDisabled(), true);
+  await page.getByRole('tablist', { name: 'SSH 会话', exact: true }).getByRole('tab').last().click();
+  assert.equal(await commandEditor.inputValue(), '');
+  await page.getByRole('button', { name: '命令编辑', exact: true }).click();
   await page.getByRole('button', { name: '分屏', exact: true }).click();
   assert.equal(await page.locator('.terminal-pane:visible').count(), 2);
   const divider = page.getByRole('separator', { name: '调整终端分屏比例' });
@@ -217,6 +404,21 @@ try {
   await page.waitForTimeout(200);
   assert.equal(await monitor.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, 'Metrics panel must fit a narrow desktop window');
   await page.screenshot({ path: join(output, 'monitor-narrow.png') });
+  const narrowViewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+  // Position the real context-menu event at the lower viewport edge to exercise clamping.
+  await fileRow(terminalDirectory).dispatchEvent('contextmenu', { clientX: narrowViewport.width - 2, clientY: narrowViewport.height - 2 });
+  await fileMenu.waitFor();
+  await expectMenuInViewport();
+  await page.keyboard.press('End');
+  assert.equal(await fileMenu.getByRole('menuitem').last().evaluate(element => {
+    const bounds = element.getBoundingClientRect();
+    const hit = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    return element === document.activeElement && bounds.top >= 0 && bounds.bottom <= innerHeight && element.contains(hit);
+  }), true, 'Keyboard navigation must reveal the final action in a long menu');
+  await page.screenshot({ path: join(output, 'directory-menu-narrow.png') });
+  await page.keyboard.press('Escape');
+  await fileMenu.waitFor({ state: 'hidden' });
+  assert.equal(await fileRow(terminalDirectory).evaluate(element => element === document.activeElement), true);
   await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1440, 940));
   await page.getByTitle('管理快捷命令', { exact: true }).click();
   const commands = page.getByRole('dialog', { name: '快捷命令管理' });
@@ -271,7 +473,7 @@ try {
     closeDialog.getByRole('button', { name: '关闭应用', exact: true }).click(),
   ]);
   desktop = undefined;
-  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, file context menu and recursive sizes, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence, themed close confirmation and shutdown.`);
+  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, file/directory/background menus, clipboard boundary stub, fresh properties, recursive sizes, menu transfers/rename/permissions/delete, safe per-session directory command, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence, themed close confirmation and shutdown.`);
 } catch (error) {
   if (desktop) { const page = await desktop.firstWindow().catch(() => null); if (page) { await page.screenshot({ path: join(output, 'smoke-failure.png') }).catch(() => {}); console.error(await page.locator('body').innerText().catch(() => 'No renderer text')); } }
   await desktop?.evaluate(({ app }) => app.exit(1)).catch(() => {});

@@ -1,4 +1,4 @@
-import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from 'ssh2';
+import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper, type Stats } from 'ssh2';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream, type WriteStream } from 'node:fs';
 import * as fs from 'node:fs/promises';
@@ -8,7 +8,7 @@ import * as net from 'node:net';
 import { type Duplex, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { SocksClient } from 'socks';
-import type { AppEvent, Credentials, Profile, RemoteFile, ServerMetrics, Transfer, Tunnel, TunnelSpec, WorkerConnect } from '../shared/types';
+import type { AppEvent, Credentials, Profile, RemoteFile, RemoteFileProperties, ServerMetrics, Transfer, Tunnel, TunnelSpec, WorkerConnect } from '../shared/types';
 import { METRICS_COMMAND, METRICS_TIMEOUT_MS, METRICS_MAX_BYTES, METRICS_CACHE_MS, parseMetricsSample, type MetricsBaseline } from './server-metrics';
 import { RemoteSizeScanner } from './remote-size';
 
@@ -53,6 +53,9 @@ function fingerprint(key: Buffer | string): string {
   return `SHA256:${createHash('sha256').update(key).digest('base64').replace(/=+$/, '')}`;
 }
 function isMissing(error: unknown): boolean { return Number((error as { code?: unknown })?.code) === 2; }
+function safeUnsigned(value: unknown, max = Number.MAX_SAFE_INTEGER): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : null;
+}
 
 /** Owns network and file handles in the utility process. No renderer or Electron UI dependency. */
 export class SSHEngine {
@@ -93,6 +96,7 @@ export class SSHEngine {
       case 'session.logging': return this.logging(args);
       case 'metrics.sample': return this.sampleMetrics(args.sessionId);
       case 'files.list': return this.listFiles(args.sessionId, args.path);
+      case 'files.properties': return this.fileProperties(args.sessionId, args.path);
       case 'files.size': {
         const s = this.connected(args.sessionId);
         const requestId = requiredString(args.requestId, '统计编号', 200);
@@ -396,6 +400,31 @@ export class SSHEngine {
       resolve(entries.filter(e => e.filename !== '.' && e.filename !== '..').map(e => ({ name: e.filename, path: path.posix.join(resolved, e.filename), size: e.attrs.size, modified: e.attrs.mtime * 1000, mode: e.attrs.mode, isDirectory: e.attrs.isDirectory(), isSymlink: e.attrs.isSymbolicLink() })));
     }));
     files.sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name)); return { path: resolved, files };
+  }
+
+  private async fileProperties(sessionId: string, remotePath: string): Promise<RemoteFileProperties> {
+    const input = requiredString(remotePath, '路径');
+    // A trailing slash may cause lstat to follow a selected directory symlink.
+    // Keep other path components intact: resolving '..' can change symlink semantics.
+    const target = input.replace(/\/+$/, '') || '/';
+    const sftp = await this.sftp(sessionId);
+    const attrs = await new Promise<Stats>((resolve, reject) => sftp.lstat(target, (error, value) => error ? reject(new Error(errorMessage(error))) : resolve(value)));
+    const mode = safeUnsigned(attrs.mode, 0xffffffff);
+    const type = mode === null ? 0 : mode & 0o170000;
+    const accessed = safeUnsigned(attrs.atime, 0xffffffff), modified = safeUnsigned(attrs.mtime, 0xffffffff);
+    const result: RemoteFileProperties = {
+      path: input, kind: type === 0o100000 ? 'file' : type === 0o040000 ? 'directory' : type === 0o120000 ? 'symlink' : 'other',
+      size: safeUnsigned(attrs.size), accessed: accessed === null ? null : accessed * 1000, modified: modified === null ? null : modified * 1000,
+      mode, uid: safeUnsigned(attrs.uid, 0xffffffff), gid: safeUnsigned(attrs.gid, 0xffffffff),
+    };
+    if (result.kind === 'symlink') {
+      // Some servers allow lstat but deny READLINK. Other attributes remain useful.
+      try {
+        const linkTarget = await new Promise<string>((resolve, reject) => sftp.readlink(target, (error, value) => error ? reject(error) : resolve(value)));
+        if (typeof linkTarget === 'string') result.linkTarget = linkTarget;
+      } catch { /* optional link target is unavailable */ }
+    }
+    return result;
   }
 
   private async upload(args: { sessionId: string; remotePath: string; localPaths: string[]; overwrite?: boolean }): Promise<Transfer[]> {
