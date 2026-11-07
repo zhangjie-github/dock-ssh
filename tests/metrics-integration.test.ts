@@ -69,19 +69,29 @@ describe('server metrics over a real SSH exec channel', () => {
     expect(fixture.metricsRequests).toBe(1);
   });
 
-  it('rejects exec denial without disconnecting SSH and allows a later sample', async () => {
+  it('bounds rejected exec channels, keeps the terminal usable and restores sampling after reconnect', async () => {
     const options: SSHFixtureOptions = { metrics: true, metricsMode: 'reject' };
-    const { fixture, engine, events, sample, output } = await setup(options);
-    await expect(sample()).rejects.toThrow();
+    const { fixture, engine, events, connect, sample, output } = await setup(options);
+    const initialSessions = fixture.sessionRequests;
+    await expect(sample()).rejects.toThrow('重新连接');
     expect(events.some(e => e.type === 'session-state' && e.status === 'error')).toBe(false);
     await engine.execute('session.input', { sessionId: 'metrics-session', data: 'still-connected\r' });
     await until(() => output().includes('still-connected'));
     options.metricsMode = 'ok';
-    await expect(sample()).rejects.toThrow('不允许');
+    await expect(sample()).rejects.toThrow('重新连接');
     expect(fixture.metricsRequests).toBe(1);
     await delay(METRICS_CACHE_MS + 100);
-    expect((await sample()).status).toBe('ok');
+    await expect(sample()).rejects.toThrow('重新连接');
+    await expect(sample()).rejects.toThrow('重新连接');
+    expect(fixture.metricsRequests).toBe(1);
+    expect(fixture.sessionRequests).toBe(initialSessions + 1);
+    await engine.execute('session.input', { sessionId: 'metrics-session', data: 'still-connected-after-retry\r' });
+    await until(() => output().includes('still-connected-after-retry'));
+    await engine.execute('session.disconnect', { sessionId: 'metrics-session' });
+    await connect('after-rejection');
+    expect((await sample('after-rejection')).status).toBe('ok');
     expect(fixture.metricsRequests).toBe(2);
+    expect(fixture.sessionRequests).toBe(initialSessions + 3);
   });
 
   it.each(['unsupported', 'partial'] as const)('reports %s metrics instead of invented zero readings', async mode => {

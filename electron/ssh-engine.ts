@@ -22,7 +22,7 @@ interface Session {
   output: Buffer[]; outputBytes: number; flushTimer?: NodeJS.Timeout;
   sftp?: SFTPWrapper; sftpPromise?: Promise<SFTPWrapper>; log?: WriteStream; logBlocked: boolean;
   sockets: Set<Duplex>;
-  metrics?: { baseline?: MetricsBaseline; last?: ServerMetrics; lastError?: Error; lastAt?: number; opening?: boolean; pending?: Promise<ServerMetrics>; cancel?: () => void };
+  metrics?: { baseline?: MetricsBaseline; last?: ServerMetrics; lastError?: Error; blockedError?: Error; lastAt?: number; opening?: boolean; pending?: Promise<ServerMetrics>; cancel?: () => void };
 }
 interface Challenge {
   sessionId: string; kind: 'host' | 'auth'; timer: NodeJS.Timeout;
@@ -135,6 +135,7 @@ export class SSHEngine {
     const s = this.connected(sessionId);
     const state = s.metrics ??= {};
     if (state.pending) return state.pending;
+    if (state.blockedError) return Promise.reject(state.blockedError);
     // ssh2 exposes the channel only after the exec request is acknowledged. If
     // that reply never arrives, don't accumulate more unacknowledged channels.
     if (state.opening) return Promise.reject(state.lastError ?? new Error('服务器尚未响应状态采集请求，请稍后重试。'));
@@ -169,7 +170,13 @@ export class SSHEngine {
       try {
         s.client.exec(METRICS_COMMAND, { pty: false }, (error, stream) => {
           state.opening = false;
-          if (error) { finish(new Error(`服务器不允许采集状态：${errorMessage(error)}`)); return; }
+          if (error) {
+            const failure = new Error(`服务器无法启动状态采集，请检查权限并重新连接后重试：${errorMessage(error)}`);
+            // ssh2 may keep a rejected exec channel open without exposing it.
+            // Bound that case to one request until this SSH session is closed.
+            if (!stream) state.blockedError = failure;
+            finish(failure); return;
+          }
           channel = stream;
           channel.on('error', (error: Error) => finish(new Error(`服务器状态采集失败：${errorMessage(error)}`)));
           if (done || s.closed) { terminate(); return; }

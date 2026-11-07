@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { SSHEngine } from '../electron/ssh-engine';
-import { METRICS_TIMEOUT_MS } from '../electron/server-metrics';
+import { METRICS_CACHE_MS, METRICS_TIMEOUT_MS } from '../electron/server-metrics';
 
 afterEach(() => { vi.useRealTimers(); });
 
@@ -33,22 +33,37 @@ describe('server metrics RPC lifecycle', () => {
     } finally { await engine.dispose(); }
   });
 
-  it('caches quick exec failures briefly instead of flooding a refusing server', async () => {
+  it('blocks further sampling after an exec rejection until the SSH session is closed', async () => {
     vi.useFakeTimers();
     const { engine, client, reply } = createEngine();
     try {
       const promise = engine.execute('metrics.sample', { sessionId: 'test' });
-      const rejected = expect(promise).rejects.toThrow('不允许');
+      const rejected = expect(promise).rejects.toThrow('重新连接');
       reply(new Error('Exec rejected'));
       await rejected;
-      await expect(engine.execute('metrics.sample', { sessionId: 'test' })).rejects.toThrow('不允许');
+      await expect(engine.execute('metrics.sample', { sessionId: 'test' })).rejects.toThrow('重新连接');
       expect(client.exec).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(1100);
-      const retry = engine.execute('metrics.sample', { sessionId: 'test' });
-      const rejectedRetry = expect(retry).rejects.toThrow('不允许');
-      reply(new Error('Exec rejected'));
-      await rejectedRetry;
+      await vi.advanceTimersByTimeAsync(METRICS_CACHE_MS + 100);
+      await expect(engine.execute('metrics.sample', { sessionId: 'test' })).rejects.toThrow('重新连接');
+      await vi.advanceTimersByTimeAsync(METRICS_TIMEOUT_MS * 2);
+      await expect(engine.execute('metrics.sample', { sessionId: 'test' })).rejects.toThrow('重新连接');
+      expect(client.exec).toHaveBeenCalledTimes(1);
+      expect(client.destroy).not.toHaveBeenCalled();
+    } finally { await engine.dispose(); }
+  });
+
+  it('allows a retry after a synchronous exec throw once the short error cache expires', async () => {
+    vi.useFakeTimers();
+    const { engine, client } = createEngine();
+    client.exec.mockImplementation(() => { throw new Error('Not connected'); });
+    try {
+      await expect(engine.execute('metrics.sample', { sessionId: 'test' })).rejects.toThrow('无法开始');
+      await expect(engine.execute('metrics.sample', { sessionId: 'test' })).rejects.toThrow('无法开始');
+      expect(client.exec).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(METRICS_CACHE_MS + 100);
+      await expect(engine.execute('metrics.sample', { sessionId: 'test' })).rejects.toThrow('无法开始');
       expect(client.exec).toHaveBeenCalledTimes(2);
+      expect(client.destroy).not.toHaveBeenCalled();
     } finally { await engine.dispose(); }
   });
 });

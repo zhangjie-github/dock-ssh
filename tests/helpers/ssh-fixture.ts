@@ -40,7 +40,7 @@ export async function createSSHFixture(options: SSHFixtureOptions = {}) {
   const clients = new Set<Connection>();
   const remoteServers = new Map<number, net.Server>();
   const sockets = new Set<net.Socket>();
-  let authenticated = 0, metricsRequests = 0;
+  let authenticated = 0, metricsRequests = 0, sessionRequests = 0;
   const terminalInputs: string[] = [], execCommands: string[] = [];
   const metricsChannels = new Set<ServerChannel>();
   const track = (socket: net.Socket) => { sockets.add(socket); socket.on('error', () => {}); socket.on('close', () => sockets.delete(socket)); return socket; };
@@ -60,6 +60,7 @@ export async function createSSHFixture(options: SSHFixtureOptions = {}) {
     });
     client.on('ready', () => { authenticated++; });
     client.on('session', accept => {
+      sessionRequests++;
       const session = accept();
       session.on('pty', acceptPty => acceptPty?.());
       session.on('window-change', acceptResize => acceptResize?.());
@@ -116,6 +117,7 @@ export async function createSSHFixture(options: SSHFixtureOptions = {}) {
   return {
     directory, port, profile, privateKey: keys.private, get authenticated() { return authenticated; },
     get metricsRequests() { return metricsRequests; },
+    get sessionRequests() { return sessionRequests; },
     get activeMetricChannels() { return metricsChannels.size; },
     get terminalInputs() { return [...terminalInputs]; },
     get execCommands() { return [...execCommands]; },
