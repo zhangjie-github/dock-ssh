@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell, Menu } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell, Menu } from 'electron';
 import { join, basename, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs';
@@ -163,6 +163,11 @@ async function handle(method: CommandName, args: any): Promise<unknown> {
       return result.canceled ? null : result.filePaths[0];
     }
     case 'app.openDataFolder': { const error = await shell.openPath(dataDirectory); if (error) throw new Error(error); return; }
+    case 'clipboard.readText': {
+      const text = await clipboard.readText();
+      if (Buffer.byteLength(text, 'utf8') > 1024 * 1024) throw new Error('剪贴板文本超过 1 MiB 限制，请分批粘贴。');
+      return text;
+    }
     case 'app.confirmClose': {
       if (!closeRequest || args.requestId !== closeRequest.requestId) throw new Error('关闭请求已失效，请重新点击窗口关闭按钮。');
       closeRequest = undefined;

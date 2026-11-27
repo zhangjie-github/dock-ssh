@@ -564,6 +564,120 @@ try {
   await closeDialog.waitFor({ state: 'hidden' });
   assert.equal(await helpDialog.isVisible(), true, 'Cancelling close must preserve the existing dialog');
   await helpDialog.getByRole('button', { name: '关闭对话框', exact: true }).click();
+  await helpDialog.waitFor({ state: 'hidden' });
+
+  // Terminal context menu: copy, paste, select-all, find, scroll-to-bottom, clear, and viewport clamping.
+  const activeTerminalPane = page.locator('.terminal-pane.active-pane');
+  const activeTerminalView = activeTerminalPane.locator('.terminal-view');
+  const activeTerminalInput = activeTerminalPane.locator('.xterm-helper-textarea');
+  const terminalMenu = page.getByRole('menu', { name: '终端操作', exact: true });
+  const viewportSize = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+  await activeTerminalView.dispatchEvent('contextmenu', { clientX: viewportSize.width - 2, clientY: viewportSize.height - 2 });
+  await terminalMenu.waitFor();
+  const terminalMenuBounds = await terminalMenu.boundingBox();
+  assert.ok(terminalMenuBounds && terminalMenuBounds.x >= 0 && terminalMenuBounds.y >= 0
+    && terminalMenuBounds.x + terminalMenuBounds.width <= viewportSize.width + 1
+    && terminalMenuBounds.y + terminalMenuBounds.height <= viewportSize.height + 1, 'Terminal context menu must stay inside the viewport');
+  for (const label of ['复制', '粘贴', '全选', '查找', '滚动到底部', '清屏']) {
+    assert.equal(await terminalMenu.getByRole('menuitem', { name: label, exact: true }).isVisible(), true, `Missing terminal menu item: ${label}`);
+  }
+  assert.equal(await terminalMenu.getByRole('menuitem', { name: '复制', exact: true }).getAttribute('aria-disabled'), 'true');
+  assert.equal(await terminalMenu.getByRole('menuitem', { name: '滚动到底部', exact: true }).getAttribute('aria-disabled'), 'true');
+  await page.keyboard.press('Escape');
+  await terminalMenu.waitFor({ state: 'hidden' });
+  assert.equal(await activeTerminalInput.evaluate(element => element === document.activeElement), true);
+
+  const beforeShiftF10Count = fixture.terminalInputs.length;
+  await activeTerminalInput.focus();
+  await page.keyboard.press('Shift+F10');
+  await terminalMenu.waitFor();
+  assert.equal(fixture.terminalInputs.slice(beforeShiftF10Count).join('').includes('\x1b[21;2~'), false, 'Shift+F10 must not send an escape sequence to the remote shell');
+
+  await terminalMenu.getByRole('menuitem', { name: '全选', exact: true }).click();
+  await terminalMenu.waitFor({ state: 'hidden' });
+  await activeTerminalView.click({ button: 'right' });
+  await terminalMenu.waitFor();
+  assert.equal(await terminalMenu.getByRole('menuitem', { name: '复制', exact: true }).getAttribute('aria-disabled'), null);
+  await page.evaluate(() => { window.__copiedText = null; });
+  await terminalMenu.getByRole('menuitem', { name: '复制', exact: true }).click();
+  await terminalMenu.waitFor({ state: 'hidden' });
+  assert.match(await page.evaluate(() => window.__copiedText ?? ''), /terminal-survives-cancelled-close/);
+
+  // Stub main-process clipboard.readText temporarily so host clipboard is never read or overwritten.
+  await desktop.evaluate(({ clipboard }) => {
+    globalThis.__docksshOriginalReadText = clipboard.readText.bind(clipboard);
+    globalThis.__docksshStubClipboardText = '';
+    clipboard.readText = async () => globalThis.__docksshStubClipboardText;
+  });
+  try {
+    await desktop.evaluate(() => { globalThis.__docksshStubClipboardText = 'terminal-menu-paste'; });
+    const pasteEventStart = await page.evaluate(() => window.__smokeEvents.length);
+    await activeTerminalView.click({ button: 'right' });
+    await terminalMenu.getByRole('menuitem', { name: '粘贴', exact: true }).click();
+    await terminalMenu.waitFor({ state: 'hidden' });
+    await page.waitForFunction(({ id, start }) => window.__smokeEvents.slice(start).filter(event => event.type === 'terminal-data' && event.sessionId === id).map(event => atob(event.data)).join('').includes('terminal-menu-paste'), { id: secondSessionId, start: pasteEventStart });
+    const otherPaneEcho = await page.evaluate(({ id, start }) => window.__smokeEvents.slice(start).filter(event => event.type === 'terminal-data' && event.sessionId !== id).map(event => atob(event.data)).join(''), { id: secondSessionId, start: pasteEventStart });
+    assert.equal(otherPaneEcho.includes('terminal-menu-paste'), false, 'Context-menu paste must target only the clicked session');
+
+    await desktop.evaluate(() => { globalThis.__docksshStubClipboardText = 'paste-line-1\npaste-line-2'; });
+    await page.evaluate(() => {
+      window.__originalConfirm = window.confirm;
+      window.__lastConfirm = null;
+      window.confirm = message => { window.__lastConfirm = String(message); return false; };
+    });
+    const beforeCancelledMultiline = fixture.terminalInputs.join('');
+    await activeTerminalView.click({ button: 'right' });
+    await terminalMenu.getByRole('menuitem', { name: '粘贴', exact: true }).click();
+    await terminalMenu.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => typeof window.__lastConfirm === 'string' && window.__lastConfirm.includes('paste-line-1'));
+    assert.equal(fixture.terminalInputs.join(''), beforeCancelledMultiline, 'Cancelling multiline paste confirmation must not send input');
+
+    await page.evaluate(() => {
+      window.__lastConfirm = null;
+      window.confirm = message => { window.__lastConfirm = String(message); return true; };
+    });
+    const multilineEventStart = await page.evaluate(() => window.__smokeEvents.length);
+    await activeTerminalView.click({ button: 'right' });
+    await terminalMenu.getByRole('menuitem', { name: '粘贴', exact: true }).click();
+    await terminalMenu.waitFor({ state: 'hidden' });
+    await page.waitForFunction(({ id, start }) => window.__smokeEvents.slice(start).filter(event => event.type === 'terminal-data' && event.sessionId === id).map(event => atob(event.data)).join('').includes('paste-line-2'), { id: secondSessionId, start: multilineEventStart });
+  } finally {
+    await page.evaluate(() => {
+      if (window.__originalConfirm) window.confirm = window.__originalConfirm;
+    });
+    await desktop.evaluate(({ clipboard }) => {
+      if (globalThis.__docksshOriginalReadText) clipboard.readText = globalThis.__docksshOriginalReadText;
+      delete globalThis.__docksshOriginalReadText;
+      delete globalThis.__docksshStubClipboardText;
+    });
+  }
+
+  // Incoming terminal output must not dismiss an open terminal context menu.
+  await activeTerminalView.click({ button: 'right' });
+  await terminalMenu.waitFor();
+  const outputEventStart = await page.evaluate(() => window.__smokeEvents.length);
+  await page.evaluate(id => window.dockssh.invoke('session.input', { sessionId: id, data: 'output-while-menu-open\r' }), secondSessionId);
+  await page.waitForFunction(({ id, start }) => window.__smokeEvents.slice(start).filter(event => event.type === 'terminal-data' && event.sessionId === id).map(event => atob(event.data)).join('').includes('output-while-menu-open'), { id: secondSessionId, start: outputEventStart });
+  assert.equal(await terminalMenu.isVisible(), true);
+  await page.keyboard.press('Escape');
+  await terminalMenu.waitFor({ state: 'hidden' });
+
+  await activeTerminalView.click({ button: 'right' });
+  await terminalMenu.getByRole('menuitem', { name: '查找', exact: true }).click();
+  await terminalMenu.waitFor({ state: 'hidden' });
+  const terminalSearchInput = activeTerminalPane.getByLabel('搜索终端内容', { exact: true });
+  await terminalSearchInput.waitFor();
+  assert.equal(await terminalSearchInput.evaluate(element => element === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  await terminalSearchInput.waitFor({ state: 'hidden' });
+
+  const beforeClearInputs = fixture.terminalInputs.length;
+  await activeTerminalView.click({ button: 'right' });
+  await terminalMenu.getByRole('menuitem', { name: '清屏', exact: true }).click();
+  await terminalMenu.waitFor({ state: 'hidden' });
+  assert.equal(fixture.terminalInputs.length, beforeClearInputs, 'Clear screen must stay local and send nothing to the shell');
+  await page.evaluate(id => window.dockssh.invoke('session.input', { sessionId: id, data: 'after-terminal-clear\r' }), secondSessionId);
+  await page.waitForFunction(() => window.__smokeEvents.filter(event => event.type === 'terminal-data').map(event => atob(event.data)).join('').includes('after-terminal-clear'));
   await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(960, 760));
   await page.waitForTimeout(200);
   assert.equal(await monitor.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true, 'Metrics panel must fit a narrow desktop window');
@@ -650,7 +764,7 @@ try {
     closeDialog.getByRole('button', { name: '关闭应用', exact: true }).click(),
   ]);
   desktop = undefined;
-  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, file/directory/background menus, clipboard boundary stub, fresh properties, recursive sizes, menu transfers/rename/permissions/delete, safe per-session directory command, process memory ranking/filtering/pause/session isolation, confirmed process termination with permission failure/retry/session binding and no real host signals, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence, themed close confirmation and shutdown.`);
+  console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, terminal context menu, file/directory/background menus, clipboard boundary stub, fresh properties, recursive sizes, menu transfers/rename/permissions/delete, safe per-session directory command, process memory ranking/filtering/pause/session isolation, confirmed process termination with permission failure/retry/session binding and no real host signals, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence, themed close confirmation and shutdown.`);
 } catch (error) {
   if (desktop) { const page = await desktop.firstWindow().catch(() => null); if (page) { await page.screenshot({ path: join(output, 'smoke-failure.png') }).catch(() => {}); console.error(await page.locator('body').innerText().catch(() => 'No renderer text')); } }
   await desktop?.evaluate(({ app }) => app.exit(1)).catch(() => {});

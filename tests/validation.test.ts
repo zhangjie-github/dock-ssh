@@ -111,6 +111,11 @@ describe('IPC validation', () => {
     expect(() => validateCommand('bootstrap', { ignored: true })).toThrow();
   });
 
+  it('requires undefined args for clipboard.readText', () => {
+    expect(validateCommand('clipboard.readText', undefined)).toBeUndefined();
+    expect(() => validateCommand('clipboard.readText', { extra: true })).toThrow();
+  });
+
   it('preserves credential opt-in flags while dropping invalid helper metadata', () => {
     expect(profileDraftSchema.parse({ ...minimumProfile, password: 'secret', rememberPassword: false, clearCredentials: true, privateKeyPath: '', agentPath: '', jumpProfileId: '', lastConnected: 'forged' })).toMatchObject({ password: 'secret', rememberPassword: false, clearCredentials: true, privateKeyPath: undefined, agentPath: undefined, jumpProfileId: undefined });
   });

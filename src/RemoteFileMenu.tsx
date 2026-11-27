@@ -13,13 +13,14 @@ export interface RemoteFileMenuItem {
   title?: string;
 }
 
-export function RemoteFileMenu({ x, y, anchor, items, onDismiss, ariaLabel = '远程文件操作' }: {
+export function RemoteFileMenu({ x, y, anchor, items, onDismiss, ariaLabel = '远程文件操作', dismissOnExternalScroll = true }: {
   x: number;
   y: number;
   anchor: HTMLElement;
   items: RemoteFileMenuItem[];
   onDismiss: () => void;
   ariaLabel?: string;
+  dismissOnExternalScroll?: boolean;
 }) {
   const menu = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({ left: x, top: y });
@@ -54,21 +55,24 @@ export function RemoteFileMenu({ x, y, anchor, items, onDismiss, ariaLabel = '�
     };
     const dismiss = () => onDismiss();
     const scroll = (event: Event) => { if (!(event.target instanceof Node) || !menu.current?.contains(event.target)) onDismiss(); };
+    const wheel = (event: WheelEvent) => { if (!(event.target instanceof Node) || !menu.current?.contains(event.target)) onDismiss(); };
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('focusin', outside);
     document.addEventListener('keydown', key, true);
-    window.addEventListener('scroll', scroll, true);
+    if (dismissOnExternalScroll) window.addEventListener('scroll', scroll, true);
+    else window.addEventListener('wheel', wheel, { capture: true, passive: true });
     window.addEventListener('resize', dismiss);
     window.addEventListener('blur', dismiss);
     return () => {
       document.removeEventListener('pointerdown', outside, true);
       document.removeEventListener('focusin', outside);
       document.removeEventListener('keydown', key, true);
-      window.removeEventListener('scroll', scroll, true);
+      if (dismissOnExternalScroll) window.removeEventListener('scroll', scroll, true);
+      else window.removeEventListener('wheel', wheel, { capture: true });
       window.removeEventListener('resize', dismiss);
       window.removeEventListener('blur', dismiss);
     };
-  }, [onDismiss, anchor]);
+  }, [onDismiss, anchor, dismissOnExternalScroll]);
   return createPortal(<div ref={menu} role="menu" aria-label={ariaLabel} className="remote-file-menu" style={position} onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}>
     {items.map(item => <Fragment key={item.id}>
       {item.separatorBefore && <div className="remote-file-menu-separator" role="separator" />}

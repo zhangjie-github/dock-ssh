@@ -121,6 +121,7 @@ const schemas: Record<CommandName, z.ZodTypeAny> = {
   'dialog.privateKey': z.undefined(),
   'app.openDataFolder': z.undefined(),
   'app.confirmClose': z.object({ requestId: id, confirm: z.boolean() }).strip(),
+  'clipboard.readText': z.undefined(),
 };
 
 /** The IPC boundary accepts only known commands and strips untrusted extra properties. */

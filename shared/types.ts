@@ -95,13 +95,14 @@ export interface Commands {
   'dialog.privateKey': { args: undefined; result: string | null };
   'app.openDataFolder': { args: undefined; result: void };
   'app.confirmClose': { args: { requestId: string; confirm: boolean }; result: void };
+  'clipboard.readText': { args: undefined; result: string };
 }
 export type CommandName = keyof Commands;
 export interface DockSSHBridge {
   invoke<K extends CommandName>(method: K, args: Commands[K]['args']): Promise<Commands[K]['result']>;
   subscribe(listener: (event: AppEvent) => void): () => void;
 }
-export const COMMANDS: CommandName[] = ['bootstrap','profile.save','profile.delete','profile.duplicate','session.connect','session.disconnect','session.input','session.resize','session.ack','session.trust','session.auth','session.logging','metrics.sample','process.terminate','files.list','files.properties','files.size','files.size.cancel','files.mkdir','files.rename','files.delete','files.chmod','files.upload','files.download','transfer.cancel','transfer.retry','tunnel.open','tunnel.close','tunnel.list','settings.save','snippet.save','snippet.delete','workspace.save','config.export','config.import','config.importOpenSSH','hostkey.delete','dialog.privateKey','app.openDataFolder','app.confirmClose'];
+export const COMMANDS: CommandName[] = ['bootstrap','profile.save','profile.delete','profile.duplicate','session.connect','session.disconnect','session.input','session.resize','session.ack','session.trust','session.auth','session.logging','metrics.sample','process.terminate','files.list','files.properties','files.size','files.size.cancel','files.mkdir','files.rename','files.delete','files.chmod','files.upload','files.download','transfer.cancel','transfer.retry','tunnel.open','tunnel.close','tunnel.list','settings.save','snippet.save','snippet.delete','workspace.save','config.export','config.import','config.importOpenSSH','hostkey.delete','dialog.privateKey','app.openDataFolder','app.confirmClose','clipboard.readText'];
 export const DEFAULT_SETTINGS: Settings = { theme: 'dark', fontSize: 14, fontFamily: 'Cascadia Code, Consolas, monospace', scrollback: 10000, compact: false, confirmMultilinePaste: true };
 export const DEFAULT_WORKSPACE: Workspace = { profileIds: [], split: 'none', filesVisible: true };
 export interface WorkerConnect { sessionId: string; profile: Profile; credentials: Credentials; jump?: { profile: Profile; credentials: Credentials }; knownHosts: KnownHost[] }
