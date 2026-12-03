@@ -8,6 +8,7 @@ import { RemoteFileMenu, type RemoteFileMenuItem } from './RemoteFileMenu';
 import { multilinePastePrompt, searchSeedFromSelection, shouldConfirmMultilinePaste, terminalMenuState } from './terminalMenu';
 import { bindTerminal } from './terminalBus';
 import { errorMessage, invoke } from './api';
+import { isMacPlatform, primaryModifier, shortcutLabel } from './platform';
 import '@xterm/xterm/css/xterm.css';
 
 interface TerminalMenuTarget {
@@ -118,14 +119,26 @@ export function TerminalView({ sessionId, settings, visible, connected, onError,
             e.preventDefault();
             if (e.type === 'keydown') live.current.openMenu();
             return false;
-        } if (e.type === 'keydown' && e.ctrlKey && e.shiftKey && e.code === 'KeyF') {
-            live.current.openSearch();
-            return false;
-        } if (e.type === 'keydown' && e.ctrlKey && e.shiftKey && e.code === 'KeyC') {
-            const value = term.getSelection();
-            if (value)
-                void navigator.clipboard.writeText(value).catch(err => live.current.onError(errorMessage(err)));
-            return false;
+        } if (e.type === 'keydown') {
+            const primary = primaryModifier(e), mac = isMacPlatform();
+            if (primary && (mac || e.shiftKey) && e.code === 'KeyF') {
+                e.preventDefault();
+                live.current.openSearch();
+                return false;
+            }
+            if (primary && (mac ? !e.shiftKey : e.shiftKey) && e.code === 'KeyC') {
+                const value = term.getSelection();
+                if (value) {
+                    e.preventDefault();
+                    void navigator.clipboard.writeText(value).catch(err => live.current.onError(errorMessage(err)));
+                    return false;
+                }
+            }
+            if (mac && primary && !e.shiftKey && e.code === 'KeyA') {
+                e.preventDefault();
+                term.selectAll();
+                return false;
+            }
         } return true; });
         const el = container.current;
         resize();
@@ -165,7 +178,7 @@ export function TerminalView({ sessionId, settings, visible, connected, onError,
             selection: target.selection,
             connected,
             canScrollBottom: target.canScrollBottom,
-        });
+        }, isMacPlatform());
         return [
             {
                 id: 'copy', label: '复制', icon: <Copy size={15} />,
@@ -225,7 +238,7 @@ export function TerminalView({ sessionId, settings, visible, connected, onError,
         termRef.current?.focus();
     } }}/><button className="icon-button" title="上一个" onClick={() => searchRef.current?.findPrevious(query)}><ArrowUp size={14}/></button><button className="icon-button" title="下一个" onClick={() => searchRef.current?.findNext(query)}><ArrowDown size={14}/></button><button className="icon-button" title="关闭搜索" onClick={() => { setSearching(false); termRef.current?.focus(); }}><X size={14}/></button></div>}
     <div className="terminal-mount" ref={container}/>
-    <button className="terminal-search-trigger icon-button" title="搜索终端（Ctrl+Shift+F）" onClick={() => openSearch()}><Search size={14}/></button>
+    <button className="terminal-search-trigger icon-button" title={`搜索终端（${shortcutLabel('Ctrl+Shift+F')}）`} onClick={() => openSearch()}><Search size={14}/></button>
     {menu && isSameView(menu) && <RemoteFileMenu key={menu.id} ariaLabel="终端操作" dismissOnExternalScroll={false} x={menu.x} y={menu.y} anchor={menu.anchor} onDismiss={() => setMenu(null)} items={menuItems(menu)} />}
   </div>;
 }

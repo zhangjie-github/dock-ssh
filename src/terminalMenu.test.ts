@@ -27,6 +27,13 @@ describe('terminal context menu helpers', () => {
     });
   });
 
+  it('uses Command shortcuts in macOS tooltips', () => {
+    const state = terminalMenuState({ selection: 'ls', connected: true, canScrollBottom: false }, true);
+    expect(state.copyTitle).toContain('⌘+C');
+    expect(state.pasteTitle).toContain('⌘+V');
+    expect(state.copyTitle).not.toContain('Ctrl');
+  });
+
   it('derives search seed only from single-line selections up to 200 characters', () => {
     expect(searchSeedFromSelection('')).toBeUndefined();
     expect(searchSeedFromSelection('nginx.service')).toBe('nginx.service');

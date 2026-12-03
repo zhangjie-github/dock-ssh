@@ -1,5 +1,16 @@
 # 验证记录
 
+## 0.8.0 macOS 适配（待真机验收）
+
+2026-12-03 在 Linux 构建环境完成代码与自动化检查：
+
+- TypeScript 严格类型检查、生产构建通过；24 个测试文件、217 项测试通过。
+- 新增 macOS / Windows 快捷键映射、终端菜单文案、Agent 路径优先级与 `launchctl` 兜底测试。
+- macOS ICNS 图标、entitlements、签名验证脚本与 CI 矩阵已配置；未在当前 Linux 环境实际生成或启动 `.app`。
+- 冒烟测试已增加 macOS 关闭窗口后保留进程、Dock `activate` 重建窗口、Cmd+K 和 Cmd+Q 确认断言；这些断言仍需在 macOS runner 执行。
+
+发布前必须在 macOS Ventura 13+ 的 Apple Silicon 与 Intel 环境分别验证：安装与首次启动、红绿灯拖拽区、菜单与 Cmd 快捷键、关闭窗口 / 退出应用、Keychain 保存与恢复、`launchctl` Agent、休眠唤醒，以及打包程序的完整冒烟测试。Developer ID 签名、Gatekeeper 与 Apple 公证尚未执行；当前 CI 只验证可构建与可运行，不代表已完成正式分发验收。
+
 ## 0.7.0 进程 CPU 与资源排序
 
 验证日期：2026-11-07；环境同 0.2.0。

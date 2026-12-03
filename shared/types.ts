@@ -13,7 +13,7 @@ export interface Settings { theme: 'dark' | 'light' | 'system'; fontSize: number
 export interface Snippet { id: string; name: string; command: string; group: string }
 export interface Workspace { profileIds: string[]; split: 'none' | 'horizontal' | 'vertical'; filesVisible: boolean }
 export interface KnownHost { host: string; port: number; fingerprint: string; addedAt: string }
-export interface Snapshot { profiles: Profile[]; settings: Settings; snippets: Snippet[]; workspace: Workspace; knownHosts: KnownHost[]; version: string; secureStorage: boolean }
+export interface Snapshot { profiles: Profile[]; settings: Settings; snippets: Snippet[]; workspace: Workspace; knownHosts: KnownHost[]; version: string; secureStorage: boolean; platform: NodeJS.Platform }
 export type SessionStatus = 'connecting' | 'authenticating' | 'connected' | 'disconnected' | 'error';
 export interface RemoteFile { name: string; path: string; size: number; modified: number; mode: number; isDirectory: boolean; isSymlink: boolean }
 export interface RemoteFileProperties {
@@ -45,7 +45,7 @@ export interface ServerMetrics {
   processes: ProcessMemorySnapshot | null;
 }
 export type AppEvent =
-  | { type: 'app-close-requested'; requestId: string; activeConnections: number; pendingTransfers: number }
+  | { type: 'app-close-requested'; requestId: string; mode: 'window' | 'app'; activeConnections: number; pendingTransfers: number }
   | { type: 'session-state'; sessionId: string; status: SessionStatus; message?: string }
   | { type: 'terminal-data'; sessionId: string; data: string }
   | { type: 'hostkey'; sessionId: string; challengeId: string; host: string; port: number; fingerprint: string; previous?: string }
@@ -94,7 +94,7 @@ export interface Commands {
   'hostkey.delete': { args: { host: string; port: number }; result: void };
   'dialog.privateKey': { args: undefined; result: string | null };
   'app.openDataFolder': { args: undefined; result: void };
-  'app.confirmClose': { args: { requestId: string; confirm: boolean }; result: void };
+  'app.confirmClose': { args: { requestId: string; mode: 'window' | 'app'; confirm: boolean }; result: void };
   'clipboard.readText': { args: undefined; result: string };
 }
 export type CommandName = keyof Commands;
@@ -103,7 +103,7 @@ export interface DockSSHBridge {
   subscribe(listener: (event: AppEvent) => void): () => void;
 }
 export const COMMANDS: CommandName[] = ['bootstrap','profile.save','profile.delete','profile.duplicate','session.connect','session.disconnect','session.input','session.resize','session.ack','session.trust','session.auth','session.logging','metrics.sample','process.terminate','files.list','files.properties','files.size','files.size.cancel','files.mkdir','files.rename','files.delete','files.chmod','files.upload','files.download','transfer.cancel','transfer.retry','tunnel.open','tunnel.close','tunnel.list','settings.save','snippet.save','snippet.delete','workspace.save','config.export','config.import','config.importOpenSSH','hostkey.delete','dialog.privateKey','app.openDataFolder','app.confirmClose','clipboard.readText'];
-export const DEFAULT_SETTINGS: Settings = { theme: 'dark', fontSize: 14, fontFamily: 'Cascadia Code, Consolas, monospace', scrollback: 10000, compact: false, confirmMultilinePaste: true };
+export const DEFAULT_SETTINGS: Settings = { theme: 'dark', fontSize: 14, fontFamily: 'ui-monospace, "SF Mono", Menlo, "Cascadia Code", Consolas, monospace', scrollback: 10000, compact: false, confirmMultilinePaste: true };
 export const DEFAULT_WORKSPACE: Workspace = { profileIds: [], split: 'none', filesVisible: true };
 export interface WorkerConnect { sessionId: string; profile: Profile; credentials: Credentials; jump?: { profile: Profile; credentials: Credentials }; knownHosts: KnownHost[] }
 export interface WorkerRequest { id: string; method: string; args: unknown }

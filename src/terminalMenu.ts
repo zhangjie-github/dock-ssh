@@ -13,12 +13,13 @@ export interface TerminalMenuState {
   scrollBottomTitle: string;
 }
 
-export function terminalMenuState(snapshot: TerminalContextSnapshot): TerminalMenuState {
+export function terminalMenuState(snapshot: TerminalContextSnapshot, mac = false): TerminalMenuState {
+  const modifier = mac ? '⌘' : 'Ctrl';
   return {
     copyDisabled: !snapshot.selection,
-    copyTitle: snapshot.selection ? '复制选中的终端内容（Ctrl+Shift+C）' : '请先在终端中选择文本',
+    copyTitle: snapshot.selection ? `复制选中的终端内容（${modifier}${mac ? '' : '+Shift'}+C）` : '请先在终端中选择文本',
     pasteDisabled: !snapshot.connected,
-    pasteTitle: snapshot.connected ? '从剪贴板粘贴到当前终端（Ctrl+Shift+V）' : '连接服务器后可粘贴到终端',
+    pasteTitle: snapshot.connected ? `从剪贴板粘贴到当前终端（${modifier}${mac ? '' : '+Shift'}+V）` : '连接服务器后可粘贴到终端',
     scrollBottomDisabled: !snapshot.canScrollBottom,
     scrollBottomTitle: snapshot.canScrollBottom ? '滚动到最新终端输出' : '已在终端底部',
   };

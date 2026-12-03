@@ -25,7 +25,9 @@ describe('IPC validation', () => {
     expect(() => validateCommand('files.size.cancel', { ...request, requestId: '' })).toThrow();
   });
   it('requires an explicit boolean decision and a valid close request identifier', () => {
-    expect(validateCommand('app.confirmClose', { requestId: 'close-1', confirm: false, force: true })).toEqual({ requestId: 'close-1', confirm: false });
+    expect(validateCommand('app.confirmClose', { requestId: 'close-1', confirm: false, force: true })).toEqual({ requestId: 'close-1', mode: 'app', confirm: false });
+    expect(validateCommand('app.confirmClose', { requestId: 'close-1', mode: 'window', confirm: true })).toEqual({ requestId: 'close-1', mode: 'window', confirm: true });
+    expect(() => validateCommand('app.confirmClose', { requestId: 'close-1', mode: 'force', confirm: true })).toThrow();
     expect(() => validateCommand('app.confirmClose', { requestId: '', confirm: true })).toThrow();
     expect(() => validateCommand('app.confirmClose', { requestId: 'close-1', confirm: 'true' })).toThrow();
   });

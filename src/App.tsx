@@ -14,6 +14,7 @@ import { ServerMetricsPanel } from './ServerMetricsPanel';
 import { commandParameters } from './commandTemplate';
 import { buildRemoteCdCommand } from './remotePathCommand';
 import { pushTerminalData, releaseTerminal } from './terminalBus';
+import { isMacPlatform, primaryModifier } from './platform';
 type Tab = {
     id: string;
     profileId: string;
@@ -54,6 +55,7 @@ export default function App() {
     }>>()), sessionRef = useRef(sessions), toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null), workspaceTimer = useRef<ReturnType<typeof setTimeout> | null>(null), initialWorkspace = useRef<Workspace | null>(null), credentialPending = useRef(false);
     sessionRef.current = sessions;
     const profiles = snapshot?.profiles ?? [], settings = snapshot?.settings ?? DEFAULT_SETTINGS;
+    const isMac = isMacPlatform(snapshot?.platform), modifier = isMac ? '⌘' : 'Ctrl';
     const active = sessions.find(s => s.id === activeId), secondary = split === 'none' ? undefined : sessions.find(s => s.id === peerId && s.id !== activeId) ?? sessions.find(s => s.id !== activeId && s.status === 'connected') ?? sessions.find(s => s.id !== activeId);
     const firstPaneIndex = sessions.findIndex(tab => tab.id === activeId || tab.id === secondary?.id);
     function resizeSplit(event: { clientX: number; clientY: number; currentTarget: HTMLElement }) { const rect = event.currentTarget.parentElement!.getBoundingClientRect(); const ratio = split === 'vertical' ? (event.clientY - rect.top) / rect.height : (event.clientX - rect.left) / rect.width; setSplitRatio(Math.min(0.8, Math.max(0.2, ratio))); }
@@ -119,19 +121,23 @@ export default function App() {
     // promote them above the close confirmation or discard partially typed input.
     useEffect(() => { if (!closeRequest) setVisibleChallenge(challenges[0]); }, [closeRequest, challenges]);
     useEffect(() => { const apply = () => { document.documentElement.dataset.theme = settings.theme === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : settings.theme; }; apply(); const media = matchMedia('(prefers-color-scheme: dark)'); media.addEventListener('change', apply); return () => media.removeEventListener('change', apply); }, [settings.theme]);
+    useEffect(() => { if (snapshot) document.documentElement.dataset.platform = snapshot.platform; }, [snapshot]);
     useEffect(() => { if (!snapshot || sessions.length === 0)
         return; if (workspaceTimer.current)
         clearTimeout(workspaceTimer.current); workspaceTimer.current = setTimeout(() => { void invoke('workspace.save', { profileIds: [...new Set(sessions.map(s => s.profileId))], split, filesVisible }).catch(() => { }); }, 500); }, [sessions.map(s => s.profileId).join(','), split, filesVisible]);
-    useEffect(() => { const onKey = (e: KeyboardEvent) => { if (closeRequest) return; if (e.ctrlKey && e.code === 'KeyK') {
+    useEffect(() => { const onKey = (e: KeyboardEvent) => { if (closeRequest) return; if (primaryModifier(e) && !e.shiftKey && e.code === 'KeyK') {
         e.preventDefault();
         setPaletteOpen(v => !v);
-    } if (e.ctrlKey && e.shiftKey && e.code === 'KeyN') {
+    } if (primaryModifier(e) && e.shiftKey && e.code === 'KeyN') {
         e.preventDefault();
         setProfileEditor(blankProfile());
-    } if (e.ctrlKey && e.shiftKey && e.code === 'KeyE') {
+    } if (primaryModifier(e) && e.shiftKey && e.code === 'KeyE') {
         e.preventDefault();
         setFilesVisible(v => !v);
-    } }; window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey); }, [closeRequest]);
+    } if (primaryModifier(e) && !e.shiftKey && e.code === 'Comma') {
+        e.preventDefault();
+        setSettingsOpen(true);
+    } }; window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey); }, [closeRequest, snapshot?.platform]);
     async function beginConnect(profile: Profile, credentials?: Credentials, askAgain = false): Promise<string | null> { try {
         let auth = credentials;
         if (!auth && ((profile.authType === 'password' && !profile.hasPassword) || askAgain)) {
@@ -237,7 +243,7 @@ export default function App() {
     }
     catch (err) {
         notify(errorMessage(err));
-    } }}><Terminal size={16}/><input value={quick} onChange={e => setQuick(e.target.value)} placeholder="快速连接  user@host:22" aria-label="快速连接地址"/><button type="submit" title="配置并连接"><ArrowRight size={15}/></button></form><button className="command-palette-button" onClick={() => setPaletteOpen(true)}><Search size={15}/><span>搜索与操作</span><kbd>Ctrl K</kbd></button><div className="header-actions"><button className="icon-button" title="使用帮助" onClick={() => setHelpOpen(true)}><CircleHelp size={18}/></button><button className="icon-button" title="偏好设置" onClick={() => setSettingsOpen(true)}><Settings2 size={18}/></button></div></header>
+    } }}><Terminal size={16}/><input value={quick} onChange={e => setQuick(e.target.value)} placeholder="快速连接  user@host:22" aria-label="快速连接地址"/><button type="submit" title="配置并连接"><ArrowRight size={15}/></button></form><button className="command-palette-button" onClick={() => setPaletteOpen(true)}><Search size={15}/><span>搜索与操作</span><kbd>{modifier} K</kbd></button><div className="header-actions"><button className="icon-button" title="使用帮助" onClick={() => setHelpOpen(true)}><CircleHelp size={18}/></button><button className="icon-button" title="偏好设置" onClick={() => setSettingsOpen(true)}><Settings2 size={18}/></button></div></header>
     <div className={`app-content ${!sidebarVisible ? 'no-sidebar' : ''} ${!filesVisible ? 'no-files' : ''}`}>
       {sidebarVisible && <aside className="sidebar"><div className="sidebar-heading"><h2>连接空间</h2><button className="icon-button add-connection" title="新建连接（Ctrl+Shift+N）" onClick={() => setProfileEditor(blankProfile())}><Plus size={18}/></button></div><label className="sidebar-search"><Search size={15}/><input placeholder="搜索名称、主机、标签…" aria-label="搜索连接" value={search} onChange={e => setSearch(e.target.value)}/>{search && <button className="icon-button" aria-label="清空搜索" onClick={() => setSearch('')}><X size={13}/></button>}</label><div className="sidebar-tabs"><button className={filter === 'all' ? 'selected' : ''} onClick={() => setFilter('all')}><Server size={14}/>全部<span>{profiles.length}</span></button><button className={filter === 'favorites' ? 'selected' : ''} onClick={() => setFilter('favorites')}><Star size={14}/>收藏</button></div>
         <div className="profile-tree">{loading ? <div className="sidebar-empty"><LoaderCircle className="spin" size={23}/><p>正在加载配置…</p></div> : groups.length === 0 ? <div className="sidebar-empty"><FolderOpen size={30}/><p>{search ? '没有匹配的连接' : filter === 'favorites' ? '收藏常用连接，快速找到它们' : '添加第一台服务器，开始你的工作空间'}</p>{!search && filter === 'all' && <button className="button small" onClick={() => setProfileEditor(blankProfile())}><Plus size={14}/>新建连接</button>}</div> : groups.map(group => <section className="profile-group" key={group}><button className="group-label" onClick={() => setCollapsed(set => { const next = new Set(set); next.has(group) ? next.delete(group) : next.add(group); return next; })}>{collapsed.has(group) ? <ChevronRight size={13}/> : <ChevronDown size={13}/>}<Folder size={13}/><span>{group}</span><small>{filtered.filter(p => (p.group || '未分组') === group).length}</small></button>{!collapsed.has(group) && filtered.filter(p => (p.group || '未分组') === group).map(profile => { const online = sessions.some(t => t.profileId === profile.id && t.status === 'connected'); return <div key={profile.id} className={`profile-row ${active?.profileId === profile.id ? 'active' : ''}`} onContextMenu={e => { e.preventDefault(); setContextProfile(profile.id); }}><button className="profile-main" onDoubleClick={() => void beginConnect(profile)} onClick={() => { const tab = sessions.find(t => t.profileId === profile.id); if (tab)
@@ -276,8 +282,8 @@ export default function App() {
     {tunnelSession && <TunnelDialog sessionId={tunnelSession} onClose={() => setTunnelSession(null)} onError={notify}/>}
     {credentialRequest && <CredentialDialog profile={credentialRequest.profile} onSubmit={result => { credentialRequest.resolve(result); setCredentialRequest(null); }}/>}
     {challenge && <ChallengeDialog key={challenge.challengeId} challenge={challenge} onClose={() => setChallenges(list => list.filter(item => item.challengeId !== challenge.challengeId))} onError={notify}/>}
-    {paletteOpen && <Dialog title="搜索与操作" onClose={() => { setPaletteOpen(false); setPaletteSearch(''); }}><div className="dialog-body palette"><label className="palette-search"><Search size={19}/><input autoFocus value={paletteSearch} onChange={e => setPaletteSearch(e.target.value)} placeholder="搜索连接名称、主机或操作…"/></label><div className="palette-results"><button onClick={() => { setPaletteOpen(false); setProfileEditor(blankProfile()); }}><Plus size={17}/><span>新建 SSH 连接</span><kbd>Ctrl Shift N</kbd></button><button onClick={() => { setPaletteOpen(false); setSettingsOpen(true); }}><Settings2 size={17}/><span>偏好设置</span></button>{profiles.filter(p => `${p.name} ${p.host}`.toLowerCase().includes(paletteSearch.toLowerCase())).map(p => <button key={p.id} onClick={() => { setPaletteOpen(false); setPaletteSearch(''); void beginConnect(p); }}><Server size={17}/><span>{p.name}<small>{p.username}@{p.host}</small></span><ArrowRight size={15}/></button>)}</div></div></Dialog>}
-    {helpOpen && <Dialog title="欢迎使用栈桥 SSH" onClose={() => setHelpOpen(false)}><div className="dialog-body help-content"><p>双击左侧连接建立会话；右键终端可使用复制、粘贴、全选、查找与清屏。文件面板跟随当前标签切换，双击目录进入、双击文件下载。</p><dl><dt>新建连接</dt><dd><kbd>Ctrl Shift N</kbd></dd><dt>快速查找</dt><dd><kbd>Ctrl K</kbd></dd><dt>显示 / 隐藏文件面板</dt><dd><kbd>Ctrl Shift E</kbd></dd><dt>搜索终端内容</dt><dd><kbd>Ctrl Shift F</kbd></dd><dt>复制终端选区</dt><dd><kbd>Ctrl Shift C</kbd></dd><dt>粘贴到终端</dt><dd><kbd>Ctrl Shift V</kbd></dd></dl><p className="muted">断线重连会创建新终端，不会重放命令或恢复远程进程。需要任务持续运行时，可在服务器上使用 tmux。会话日志可能包含敏感输出，请妥善保存。</p></div></Dialog>}
+    {paletteOpen && <Dialog title="搜索与操作" onClose={() => { setPaletteOpen(false); setPaletteSearch(''); }}><div className="dialog-body palette"><label className="palette-search"><Search size={19}/><input autoFocus value={paletteSearch} onChange={e => setPaletteSearch(e.target.value)} placeholder="搜索连接名称、主机或操作…"/></label><div className="palette-results"><button onClick={() => { setPaletteOpen(false); setProfileEditor(blankProfile()); }}><Plus size={17}/><span>新建 SSH 连接</span><kbd>{modifier} Shift N</kbd></button><button onClick={() => { setPaletteOpen(false); setSettingsOpen(true); }}><Settings2 size={17}/><span>偏好设置</span></button>{profiles.filter(p => `${p.name} ${p.host}`.toLowerCase().includes(paletteSearch.toLowerCase())).map(p => <button key={p.id} onClick={() => { setPaletteOpen(false); setPaletteSearch(''); void beginConnect(p); }}><Server size={17}/><span>{p.name}<small>{p.username}@{p.host}</small></span><ArrowRight size={15}/></button>)}</div></div></Dialog>}
+    {helpOpen && <Dialog title="欢迎使用栈桥 SSH" onClose={() => setHelpOpen(false)}><div className="dialog-body help-content"><p>双击左侧连接建立会话；右键终端可使用复制、粘贴、全选、查找与清屏。文件面板跟随当前标签切换，双击目录进入、双击文件下载。</p><dl><dt>新建连接</dt><dd><kbd>{modifier} Shift N</kbd></dd><dt>快速查找</dt><dd><kbd>{modifier} K</kbd></dd><dt>显示 / 隐藏文件面板</dt><dd><kbd>{modifier} Shift E</kbd></dd><dt>搜索终端内容</dt><dd><kbd>{modifier} Shift F</kbd></dd><dt>复制终端选区</dt><dd><kbd>{modifier} Shift C</kbd></dd><dt>粘贴到终端</dt><dd><kbd>{modifier} Shift V</kbd></dd></dl><p className="muted">断线重连会创建新终端，不会重放命令或恢复远程进程。需要任务持续运行时，可在服务器上使用 tmux。会话日志可能包含敏感输出，请妥善保存。</p></div></Dialog>}
     {closeRequest && <CloseAppDialog key={closeRequest.requestId} request={closeRequest} onCancelled={() => setCloseRequest(current => current?.requestId === closeRequest.requestId ? null : current)} />}
   </div>;
 }

@@ -3,11 +3,25 @@ import electronPath from 'electron';
 import { build } from 'esbuild';
 import { mkdir, writeFile, readFile, mkdtemp, rm, stat } from 'node:fs/promises';
 import { resolve, join, sep } from 'node:path';
+import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const root = resolve(import.meta.dirname, '..');
 const packaged = process.argv.includes('--packaged');
+const packagedCandidates = process.platform === 'darwin'
+  ? [
+    process.env.DOCKSSH_PACKAGED_EXECUTABLE,
+    join(root, `release/mac-${process.arch}/DockSSH.app/Contents/MacOS/DockSSH`),
+    join(root, 'release/mac/DockSSH.app/Contents/MacOS/DockSSH'),
+  ]
+  : [
+    process.env.DOCKSSH_PACKAGED_EXECUTABLE,
+    join(root, `release/win-${process.arch}/DockSSH.exe`),
+    join(root, 'release/win-unpacked/DockSSH.exe'),
+  ];
+const packagedExecutable = packagedCandidates.find(candidate => candidate && existsSync(candidate));
+if (packaged && !packagedExecutable) throw new Error(`找不到打包程序，请先运行对应平台的 pack 命令，或设置 DOCKSSH_PACKAGED_EXECUTABLE。已检查：${packagedCandidates.filter(Boolean).join(', ')}`);
 const output = join(root, 'test-results');
 await mkdir(output, { recursive: true });
 const userData = await mkdtemp(join(output, 'smoke-data-'));
@@ -34,16 +48,39 @@ delete env.DOCKSSH_DEV_URL;
 let desktop;
 const pageErrors = [];
 try {
-  desktop = await electron.launch({ executablePath: packaged ? join(root, 'release/win-unpacked/DockSSH.exe') : electronPath, args: packaged ? [] : [root], env, timeout: 45000 });
-  const page = await desktop.firstWindow();
+  desktop = await electron.launch({ executablePath: packaged ? packagedExecutable : electronPath, args: packaged ? [] : [root], env, timeout: 45000 });
+  let page = await desktop.firstWindow();
   page.on('pageerror', error => pageErrors.push(error.message));
   await page.waitForFunction(() => !!window.dockssh, { timeout: 20000 });
   await page.getByRole('button', { name: '新建 SSH 连接', exact: true }).waitFor();
   assert.equal(await page.evaluate(() => typeof window.require), 'undefined');
   const initial = await page.evaluate(() => window.dockssh.invoke('bootstrap', undefined));
   assert.equal(initial.profiles.length, 0);
+  assert.equal(initial.platform, process.platform);
   await page.screenshot({ path: join(output, 'welcome.png') });
+  if (process.platform === 'darwin') {
+    await desktop.evaluate(async ({ BrowserWindow }) => {
+      const target = BrowserWindow.getAllWindows()[0];
+      const closed = new Promise(resolve => target.once('closed', resolve));
+      target.close();
+      await closed;
+    });
+    assert.equal(desktop.windows().length, 0, 'Closing the last macOS window must keep the application alive');
+    const reopened = desktop.waitForEvent('window');
+    await desktop.evaluate(({ app }) => app.emit('activate'));
+    page = await reopened;
+    page.on('pageerror', error => pageErrors.push(error.message));
+    await page.waitForFunction(() => !!window.dockssh);
+    await page.getByRole('button', { name: '新建 SSH 连接', exact: true }).waitFor();
+  }
   await page.evaluate(() => { window.__smokeEvents = []; window.dockssh.subscribe(event => window.__smokeEvents.push(event)); });
+  if (process.platform === 'darwin') {
+    await page.keyboard.press('Meta+k');
+    const palette = page.getByRole('dialog', { name: '搜索与操作', exact: true });
+    await palette.waitFor();
+    await page.keyboard.press('Escape');
+    await palette.waitFor({ state: 'hidden' });
+  }
   await page.getByRole('button', { name: '新建 SSH 连接', exact: true }).click();
   await page.getByLabel('连接名称', { exact: true }).fill('本机集成测试');
   await page.getByLabel('主机地址', { exact: false }).fill('127.0.0.1');
@@ -507,7 +544,7 @@ try {
   await page.screenshot({ path: join(output, 'workspace-dark.png') });
 
   // Exercise the real native-window close event, not a renderer-only mock.
-  const closeDialog = page.getByRole('dialog', { name: '关闭 DockSSH', exact: true });
+  const closeDialog = page.getByRole('dialog', { name: '关闭窗口', exact: true });
   const requestClose = () => desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
   await requestClose();
   await closeDialog.waitFor({ timeout: 10000 });
@@ -526,9 +563,17 @@ try {
   await closeDialog.getByRole('button', { name: '继续使用', exact: true }).click();
   await closeDialog.waitFor({ state: 'hidden' });
   assert.equal(page.isClosed(), false);
-  await assert.rejects(page.evaluate(requestId => window.dockssh.invoke('app.confirmClose', { requestId, confirm: true }), firstCloseRequest.requestId), 'A cancelled close request must not be reusable');
+  await assert.rejects(page.evaluate(requestId => window.dockssh.invoke('app.confirmClose', { requestId, mode: 'window', confirm: true }), firstCloseRequest.requestId), 'A cancelled close request must not be reusable');
   await page.evaluate(id => window.dockssh.invoke('session.input', { sessionId: id, data: 'terminal-survives-cancelled-close\r' }), secondSessionId);
   await page.waitForFunction(() => window.__smokeEvents.filter(event => event.type === 'terminal-data').map(event => atob(event.data)).join('').includes('terminal-survives-cancelled-close'));
+
+  await desktop.evaluate(({ app }) => app.quit());
+  const quitDialog = page.getByRole('dialog', { name: '退出 DockSSH', exact: true });
+  await quitDialog.waitFor();
+  assert.equal(await page.evaluate(() => window.__smokeEvents.filter(event => event.type === 'app-close-requested').at(-1).mode), 'app');
+  await quitDialog.getByRole('button', { name: '继续使用', exact: true }).click();
+  await quitDialog.waitFor({ state: 'hidden' });
+  assert.equal(page.isClosed(), false);
 
   await page.getByRole('button', { name: '设置与数据', exact: true }).click();
   await page.getByRole('button', { name: '浅色', exact: true }).click();
@@ -759,10 +804,24 @@ try {
   await page.evaluate(id => window.dockssh.invoke('session.disconnect', { sessionId: id }), sessionId);
   await page.waitForFunction(() => document.querySelector('[data-close-count="connections"]')?.firstChild?.textContent === '1');
   assert.equal(await page.evaluate(() => window.__smokeEvents.filter(event => event.type === 'app-close-requested').at(-1).requestId), finalCloseRequestId, 'Count updates must preserve the active close request');
-  await Promise.all([
-    desktop.waitForEvent('close', { timeout: 20000 }),
-    closeDialog.getByRole('button', { name: '关闭应用', exact: true }).click(),
-  ]);
+  if (process.platform === 'darwin') {
+    const closedWindow = page.waitForEvent('close');
+    await closeDialog.getByRole('button', { name: '关闭窗口', exact: true }).click();
+    await closedWindow;
+    assert.equal(desktop.windows().length, 0, 'Closing a confirmed macOS window must not quit the application');
+    const reopened = desktop.waitForEvent('window');
+    await desktop.evaluate(({ app }) => app.emit('activate'));
+    page = await reopened;
+    page.on('pageerror', error => pageErrors.push(error.message));
+    await page.waitForFunction(() => !!window.dockssh);
+    await Promise.all([desktop.waitForEvent('close', { timeout: 20000 }), desktop.evaluate(({ app }) => app.quit())]);
+    assert.deepEqual(pageErrors, []);
+  } else {
+    await Promise.all([
+      desktop.waitForEvent('close', { timeout: 20000 }),
+      closeDialog.getByRole('button', { name: '关闭窗口', exact: true }).click(),
+    ]);
+  }
   desktop = undefined;
   console.log(`${packaged ? 'Packaged' : 'Electron'} smoke passed: isolated renderer, SSH/SFTP, terminal context menu, file/directory/background menus, clipboard boundary stub, fresh properties, recursive sizes, menu transfers/rename/permissions/delete, safe per-session directory command, process memory ranking/filtering/pause/session isolation, confirmed process termination with permission failure/retry/session binding and no real host signals, server metrics and pause, per-session monitoring, narrow layout, resizable split, command parameters, themes, encrypted persistence, themed close confirmation and shutdown.`);
 } catch (error) {

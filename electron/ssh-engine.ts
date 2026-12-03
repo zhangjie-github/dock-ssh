@@ -12,6 +12,7 @@ import type { AppEvent, Credentials, Profile, RemoteFile, RemoteFileProperties, 
 import { METRICS_COMMAND, METRICS_TIMEOUT_MS, METRICS_MAX_BYTES, METRICS_CACHE_MS, parseMetricsSample, type MetricsBaseline } from './server-metrics';
 import { RemoteSizeScanner } from './remote-size';
 import { RemoteProcessController } from './process-control';
+import { resolveAgentPath } from './agent';
 
 const HIGH_WATER = 256 * 1024;
 const LOW_WATER = 64 * 1024;
@@ -284,8 +285,12 @@ export class SSHEngine {
       const stat = await fs.stat(keyPath); if (!stat.isFile() || stat.size > 1024 * 1024) throw new Error('私钥文件无效或过大。');
       config.privateKey = await fs.readFile(keyPath); config.passphrase = credentials.passphrase;
     } else if (profile.authType === 'agent') {
-      config.agent = profile.agentPath || process.env.SSH_AUTH_SOCK || (process.platform === 'win32' ? '\\\\.\\pipe\\openssh-ssh-agent' : undefined);
-      if (!config.agent) throw new Error('未找到 SSH Agent，请设置代理套接字路径。');
+      config.agent = resolveAgentPath(process.platform, profile.agentPath, process.env);
+      if (!config.agent) throw new Error(process.platform === 'darwin'
+        ? '未找到 SSH Agent，请启动 Agent、确认 launchctl 中的 SSH_AUTH_SOCK，或在连接设置中填写代理套接字路径。'
+        : process.platform === 'win32'
+          ? '未找到 SSH Agent，请启动 OpenSSH Agent，或在连接设置中填写 named pipe 路径。'
+          : '未找到 SSH Agent，请设置 SSH_AUTH_SOCK 或在连接设置中填写代理套接字路径。');
     } else config.password = credentials.password;
     client.on('keyboard-interactive', (name, instructions, _language, prompts, finish) => {
       if (s.closed) { finish([]); return; }

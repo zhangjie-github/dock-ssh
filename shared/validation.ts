@@ -120,7 +120,7 @@ const schemas: Record<CommandName, z.ZodTypeAny> = {
   'hostkey.delete': z.object({ host: hostSchema, port }).strip(),
   'dialog.privateKey': z.undefined(),
   'app.openDataFolder': z.undefined(),
-  'app.confirmClose': z.object({ requestId: id, confirm: z.boolean() }).strip(),
+  'app.confirmClose': z.object({ requestId: id, mode: z.enum(['window', 'app']).default('app'), confirm: z.boolean() }).strip(),
   'clipboard.readText': z.undefined(),
 };
 

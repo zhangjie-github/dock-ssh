@@ -25,7 +25,7 @@ export function CloseAppDialog({ request, onCancelled }: {
     setBusy(confirm ? 'confirm' : 'cancel');
     setError('');
     try {
-      await invoke('app.confirmClose', { requestId: request.requestId, confirm });
+      await invoke('app.confirmClose', { requestId: request.requestId, mode: request.mode, confirm });
       if (!confirm) onCancelled();
       // Keep the dialog locked while the main process finishes shutdown.
     } catch (reason) {
@@ -35,12 +35,12 @@ export function CloseAppDialog({ request, onCancelled }: {
     }
   }
 
-  return <Dialog title="关闭 DockSSH" onClose={() => void decide(false)} closeDisabled={busy !== null}>
+  return <Dialog title={request.mode === 'app' ? '退出 DockSSH' : '关闭窗口'} onClose={() => void decide(false)} closeDisabled={busy !== null}>
     <div className="close-app-dialog" aria-busy={busy !== null}>
       <div className="dialog-body close-app-body">
         <div className="close-app-intro">
           <span className="feature-icon"><LogOut size={23} aria-hidden="true" /></span>
-          <div><h3>结束当前工作区？</h3><p>关闭应用将断开当前连接，并取消未完成的文件传输。</p></div>
+          <div><h3>{request.mode === 'app' ? '退出当前工作区？' : '关闭当前工作区？'}</h3><p>{request.mode === 'app' ? '退出应用将断开当前连接，并取消未完成的文件传输。' : '关闭窗口将断开当前连接，并取消未完成的文件传输。'}</p></div>
         </div>
         <dl className="close-app-summary">
           <div><dt><Server size={15} aria-hidden="true" />活动连接</dt><dd data-close-count="connections">{request.activeConnections}<span>个连接</span></dd></div>
@@ -51,7 +51,7 @@ export function CloseAppDialog({ request, onCancelled }: {
       </div>
       <footer className="dialog-footer close-app-actions">
         <button ref={continueButton} type="button" className="button" disabled={busy !== null} onClick={() => void decide(false)}>继续使用</button>
-        <button type="button" className="button danger" disabled={busy !== null} onClick={() => void decide(true)}>{busy === 'confirm' ? <><LoaderCircle size={15} className="spin" aria-hidden="true" />正在关闭…</> : '关闭应用'}</button>
+        <button type="button" className="button danger" disabled={busy !== null} onClick={() => void decide(true)}>{busy === 'confirm' ? <><LoaderCircle size={15} className="spin" aria-hidden="true" />{request.mode === 'app' ? '正在退出…' : '正在关闭…'}</> : request.mode === 'app' ? '退出应用' : '关闭窗口'}</button>
       </footer>
     </div>
   </Dialog>;

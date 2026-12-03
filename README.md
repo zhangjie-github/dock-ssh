@@ -14,7 +14,7 @@
 - 支持 `{{变量名}}` 的命令片段、参数预览、指定目标广播、可选会话日志和工作区连接列表／分屏方向保存。
 - SQLite 配置存储、系统加密凭据、无凭据配置导入导出、OpenSSH 配置导入。
 
-程序启动时没有虚构连接或演示数据，需要自行添加服务器。远程系统需要启用 SSH 服务；文件管理还需要服务端支持 SFTP。当前版本为 0.7.0。完整方案中的会话拖放排序、文件拖放上传、连接批量编辑和配置继承等仍在后续范围，详见 [架构与版本范围](docs/architecture.md)。
+程序启动时没有虚构连接或演示数据，需要自行添加服务器。远程系统需要启用 SSH 服务；文件管理还需要服务端支持 SFTP。当前版本为 0.8.0，新增 macOS Ventura 13 及以上的 Apple Silicon / Intel 构建与平台适配，发布验收状态见[验证记录](docs/verification.md)。完整方案中的会话拖放排序、文件拖放上传、连接批量编辑和配置继承等仍在后续范围，详见 [架构与版本范围](docs/architecture.md)。
 
 下图来自本机临时 SSH 服务的端到端测试，监控指标使用固定测试样本：
 
@@ -26,7 +26,7 @@
 
 ## 开发和运行
 
-建议使用 Node.js 24 LTS、npm 11，以及 Windows 10/11 x64。其他平台尚未完成发布验收。
+建议使用 Node.js 24 LTS、npm 11。Windows 10/11 x64 和 macOS Ventura 13+（Apple Silicon / Intel）均可构建；Linux 暂未提供安装包和发布验收。
 
 ```powershell
 npm ci
@@ -46,13 +46,44 @@ npm start
 
 开发模式的 React 界面支持热更新；修改 Electron 主进程或 SSH 服务后需要重启 `npm run dev`。
 
-## Windows 安装包
+macOS 使用相同的 npm 命令。`npm run dev` 默认使用宿主平台运行时；首次运行若缺少 Electron 二进制，先执行 `npm run install:runtime`。
+
+## 安装包
+
+### Windows
 
 ```powershell
 npm run dist
 ```
 
-输出位于 `release/DockSSH-<version>-x64-Setup.exe`。`npm run pack` 只生成免安装目录。当前没有配置发布者代码签名，分发前可自行配置签名证书。
+输出位于 `release/DockSSH-<version>-x64-Setup.exe`。`npm run pack:win` 只生成免安装目录。当前没有配置发布者代码签名，分发前可自行配置签名证书。
+
+### macOS
+
+```bash
+npm run pack:mac       # 生成 .app，输出到 release/mac-<arch>/
+npm run dist:mac       # 生成 DMG 和 ZIP
+npm run test:packaged  # 对打包程序运行端到端验证
+npm run verify:mac     # 类型检查、测试、打包及打包后验证
+```
+
+产物位于 `release/`。`npm run pack` / `npm run dist` 按当前宿主平台构建；也可用 `--arm64` / `--x64` 指定架构。当前默认生成独立架构包，不生成 universal 包。
+
+未签名或临时签名的应用首次打开时，可在 Finder 中右键选择“打开”，或在系统“隐私与安全性”中允许运行。不要为消除提示而关闭系统全局安全检查。正式分发应配置 Developer ID 签名和 Apple 公证：
+
+```bash
+export CSC_LINK=/path/to/DeveloperIDApplication.p12
+export CSC_KEY_PASSWORD='...'
+export APPLE_ID='...'
+export APPLE_APP_SPECIFIC_PASSWORD='...'
+export APPLE_TEAM_ID='...'
+npm run dist:mac
+REQUIRE_NOTARIZED=1 ./scripts/verify-mac-signing.sh release/mac-arm64/DockSSH.app
+```
+
+签名证书和 Apple ID 凭据应保存在 CI 密钥或本机安全存储中，不要提交到仓库。签名权限位于 `build/entitlements.mac*.plist`；未配置证书时 electron-builder 可能仅做临时签名，不能等同于可公开分发的签名包。
+
+macOS 上 Cmd+W 关闭窗口并断开会话，但应用保留在 Dock；点击 Dock 图标可重新打开。Cmd+Q 退出应用，有活动连接或传输时会要求确认。快捷键可在界面中查看，Windows 上继续使用 Ctrl。
 
 ## 使用
 
@@ -71,8 +102,8 @@ npm run dist
 
 ## 数据与安全边界
 
-- 配置位于 Electron 的用户数据目录，Windows 通常为 `%APPDATA%/DockSSH`。可从设置打开实际目录。
-- `dockssh.sqlite` 保存会话配置及加密凭据。密码和私钥口令使用 Electron `safeStorage` 加密；Windows 下由 DPAPI 提供保护。私钥文件内容不会写入配置库。
+- 配置位于 Electron 的用户数据目录，Windows 通常为 `%APPDATA%/DockSSH`，macOS 为 `~/Library/Application Support/DockSSH`。可从设置打开实际目录。
+- `dockssh.sqlite` 保存会话配置及加密凭据。密码和私钥口令使用 Electron `safeStorage` 加密；Windows 下由 DPAPI、macOS 下由 Keychain 提供保护。私钥文件内容不会写入配置库。
 - 未勾选保存的凭据仅在当前应用进程中使用；退出后需要重新输入。
 - 普通配置导出包含连接、分组和命令片段，不包含密码、私钥口令、私钥内容、已信任的主机指纹、外观设置或工作区状态。私钥路径属于配置，可能包含本机用户名。
 - 会话日志默认关闭。启用后记录远端终端输出，输出可能包含业务敏感信息，需要自行保管。

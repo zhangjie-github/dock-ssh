@@ -1,6 +1,6 @@
 {
   "name": "dockssh",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "栈桥 SSH — a local-first desktop SSH and SFTP workspace",
   "private": true,
   "type": "module",
@@ -13,10 +13,15 @@
     "test": "vitest run",
     "start": "electron .",
     "install:runtime": "node node_modules/electron/install.js",
-    "pack": "npm run build && electron-builder --win --dir",
-    "dist": "npm run build && electron-builder --win nsis",
+    "pack": "npm run build && electron-builder --dir --publish never",
+    "dist": "npm run build && electron-builder --publish never",
+    "pack:mac": "npm run build && electron-builder --mac --dir --publish never",
+    "dist:mac": "npm run build && electron-builder --mac dmg zip --publish never",
+    "pack:win": "npm run build && electron-builder --win --dir --publish never",
+    "dist:win": "npm run build && electron-builder --win nsis --publish never",
     "test:smoke": "node scripts/smoke.mjs",
-    "test:packaged": "node scripts/smoke.mjs --packaged"
+    "test:packaged": "node scripts/smoke.mjs --packaged",
+    "verify:mac": "npm run typecheck && npm test && npm run dist:mac && npm run test:packaged"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
@@ -62,7 +67,12 @@
       "dist-electron/**/*",
       "assets/icon.png",
       "assets/icon.ico",
-      "package.json"
+      "assets/icon.icns",
+      "package.json",
+      "!node_modules/cpu-features/**",
+      "!node_modules/cpu-features-*/**",
+      "!node_modules/nan/**",
+      "!node_modules/buildcheck/**"
     ],
     "extraResources": [
       {
@@ -70,18 +80,33 @@
         "to": "sql-wasm.wasm"
       }
     ],
+    "mac": {
+      "icon": "assets/icon.icns",
+      "category": "public.app-category.developer-tools",
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "minimumSystemVersion": "13.0.0",
+      "darkModeSupport": true,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.inherit.plist",
+      "artifactName": "DockSSH-${version}-${arch}.${ext}"
+    },
     "win": {
       "icon": "assets/icon.ico",
       "target": [
         "nsis"
       ],
-      "signExecutable": false
+      "signExecutable": false,
+      "artifactName": "DockSSH-${version}-${arch}-Setup.${ext}"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true
-    },
-    "artifactName": "DockSSH-${version}-${arch}-Setup.${ext}"
+    }
   }
 }

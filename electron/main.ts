@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell, Menu } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell, Menu, nativeTheme, type MenuItemConstructorOptions } from 'electron';
 import { join, basename, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs';
@@ -13,11 +13,15 @@ import { COMMANDS, type AppEvent, type CommandName, type Credentials, type Profi
 let window: BrowserWindow | undefined;
 let store: StateStore;
 let worker: WorkerClient;
+const isMac = process.platform === 'darwin';
 let quitting = false;
 let shutdownFinished = false;
 let rendererUnresponsive = false;
 let fallbackClosePending = false;
-let closeRequest: Extract<AppEvent, { type: 'app-close-requested' }> | undefined;
+let closeDecisionPending = false;
+let windowPromise: Promise<BrowserWindow> | undefined;
+const approvedWindowCloses = new WeakSet<BrowserWindow>();
+let closeRequest: (Extract<AppEvent, { type: 'app-close-requested' }> & { target: BrowserWindow }) | undefined;
 const credentials = new Map<string, Credentials>();
 const sessions = new Map<string, { profileId: string; status: SessionStatus }>();
 const transfers = new Map<string, Transfer>();
@@ -39,6 +43,7 @@ function notify(event: AppEvent) {
     if (window && !window.isDestroyed()) window.webContents.send('dockssh:event', { type: 'notice', message: event.type === 'hostkey-trusted' ? '主机指纹未能写入配置；本次连接仍可使用，下次将重新核对。请检查磁盘权限与空间。' : '连接记录未能保存，请检查本地配置目录权限与磁盘空间。' } satisfies AppEvent);
   }
   if (event.type === 'transfer') transfers.set(event.transfer.id, event.transfer);
+  if (event.type === 'session-state' && (event.status === 'disconnected' || event.status === 'error')) sessions.delete(event.sessionId);
   if (window && !window.isDestroyed()) window.webContents.send('dockssh:event', event);
   if (event.type === 'session-state' || event.type === 'transfer') publishCloseRequest();
 }
@@ -59,9 +64,10 @@ function publishCloseRequest(force = false) {
 }
 
 function finishClosing() {
-  if (quitting) return;
+  if (quitting || shutdownFinished) return;
   quitting = true;
   closeRequest = undefined;
+  closeDecisionPending = false;
   void (async () => {
     try { await worker.dispose(); }
     finally {
@@ -74,15 +80,110 @@ function finishClosing() {
   })().catch(() => app.exit(1));
 }
 
-// Keep a way to quit if the renderer cannot display the themed confirmation.
-async function fallbackClose() {
-  if (fallbackClosePending || quitting || !window || window.isDestroyed()) return;
+function finishWindowClose(target: BrowserWindow) {
+  if (target.isDestroyed()) return;
+  for (const [sessionId, session] of sessions) {
+    session.status = 'disconnected';
+    sessions.delete(sessionId);
+    void worker.execute('session.disconnect', { sessionId }).catch(() => {});
+    notify({ type: 'session-state', sessionId, status: 'disconnected' });
+    for (const [id, transfer] of transfers) {
+      if (transfer.sessionId === sessionId && (transfer.status === 'running' || transfer.status === 'queued')) {
+        const cancelled = { ...transfer, status: 'cancelled' as const };
+        transfers.set(id, cancelled);
+        notify({ type: 'transfer', transfer: cancelled });
+      }
+    }
+  }
+  approvedWindowCloses.add(target);
+  target.close();
+}
+
+// Keep a native confirmation available if a renderer cannot display the themed one.
+async function fallbackClose(mode: 'window' | 'app', target?: BrowserWindow) {
+  if (fallbackClosePending || quitting) return;
   fallbackClosePending = true;
   try {
     const counts = closeCounts();
-    const result = await dialog.showMessageBox(window, { type: 'question', title: '关闭 DockSSH', message: `当前有 ${counts.activeConnections} 个活动连接、${counts.pendingTransfers} 个传输任务。`, detail: '界面暂时无法响应。关闭将断开连接并取消未完成传输。', buttons: ['继续使用', '关闭应用'], defaultId: 0, cancelId: 0 });
-    if (result.response === 1) finishClosing();
+    const title = mode === 'app' ? '退出 DockSSH' : '关闭窗口';
+    const options = { type: 'question' as const, title, message: `当前有 ${counts.activeConnections} 个活动连接、${counts.pendingTransfers} 个传输任务。`, detail: '界面暂时无法响应。确认将断开连接并取消未完成传输。', buttons: ['继续使用', mode === 'app' ? '退出应用' : '关闭窗口'], defaultId: 0, cancelId: 0 };
+    const result = target && !target.isDestroyed() ? await dialog.showMessageBox(target, options) : await dialog.showMessageBox(options);
+    if (result.response === 1) mode === 'app' ? finishClosing() : finishWindowClose(target!);
   } finally { fallbackClosePending = false; }
+}
+
+function requestClose(mode: 'window' | 'app', target?: BrowserWindow) {
+  if (quitting || closeDecisionPending) return;
+  const counts = closeCounts();
+  if (!counts.activeConnections && !counts.pendingTransfers) {
+    if (mode === 'app') finishClosing();
+    else if (target) finishWindowClose(target);
+    return;
+  }
+  // App shutdown can start without a surviving window (for example from the Dock).
+  if (!target || target.isDestroyed()) {
+    if (mode === 'app') {
+      closeDecisionPending = true;
+      void fallbackClose(mode).finally(() => { closeDecisionPending = false; });
+    }
+    return;
+  }
+  closeDecisionPending = true;
+  if (target.webContents.isCrashed() || rendererUnresponsive) {
+    void fallbackClose(mode, target).finally(() => { closeDecisionPending = false; });
+    return;
+  }
+  closeRequest = { type: 'app-close-requested', requestId: randomUUID(), mode, target, ...counts };
+  target.webContents.send('dockssh:event', closeRequest);
+}
+
+function cancelCloseRequest() {
+  closeRequest = undefined;
+  closeDecisionPending = false;
+}
+
+function presentWindow(target: BrowserWindow) {
+  if (target.isMinimized()) target.restore();
+  target.show();
+  target.focus();
+}
+
+function applicationMenu(): MenuItemConstructorOptions[] {
+  const appMenu: MenuItemConstructorOptions = {
+    label: app.name,
+    submenu: [
+      { role: 'about' },
+      { type: 'separator' },
+      { role: 'services' },
+      { type: 'separator' },
+      { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
+      { type: 'separator' },
+      { role: 'quit' },
+    ],
+  };
+  const editMenu: MenuItemConstructorOptions = {
+    label: '编辑',
+    submenu: [
+      { role: 'undo' }, { role: 'redo' }, { type: 'separator' },
+      { role: 'cut' }, { role: 'copy' }, { role: 'paste' },
+      { type: 'separator' },
+      { label: '粘贴并匹配样式', role: 'pasteAndMatchStyle' },
+      { label: '删除', role: 'delete' },
+      { role: 'selectAll' },
+    ],
+  };
+  const viewMenu: MenuItemConstructorOptions = {
+    label: '视图',
+    submenu: [
+      { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' },
+      { role: 'togglefullscreen' },
+    ],
+  };
+  const windowMenu: MenuItemConstructorOptions = {
+    label: '窗口', role: 'windowMenu',
+    submenu: [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, { role: 'front' }, { role: 'close' }],
+  };
+  return [appMenu, editMenu, viewMenu, windowMenu];
 }
 
 async function connect(profileId: string, override?: Credentials) {
@@ -136,7 +237,7 @@ async function importConfiguration(openSSH: boolean) {
 async function handle(method: CommandName, args: any): Promise<unknown> {
   if (quitting) throw new Error('应用正在关闭，请等待连接和传输清理完成。');
   switch (method) {
-    case 'bootstrap': return { profiles: store.profiles(), settings: store.settings(), snippets: store.snippets(), workspace: store.workspace(), knownHosts: store.knownHosts(), version: app.getVersion(), secureStorage: safeStorage.isEncryptionAvailable() };
+    case 'bootstrap': return { profiles: store.profiles(), settings: store.settings(), snippets: store.snippets(), workspace: store.workspace(), knownHosts: store.knownHosts(), version: app.getVersion(), secureStorage: safeStorage.isEncryptionAvailable(), platform: process.platform };
     case 'profile.save': {
       const profile = store.saveProfile(args);
       if (args.clearCredentials) credentials.delete(profile.id);
@@ -153,13 +254,13 @@ async function handle(method: CommandName, args: any): Promise<unknown> {
       return store.saveProfile(copy);
     }
     case 'session.connect': return connect(args.profileId, args.credentials);
-    case 'settings.save': return store.saveSettings(args);
+    case 'settings.save': { const settings = store.saveSettings(args); nativeTheme.themeSource = settings.theme; return settings; }
     case 'workspace.save': return store.saveWorkspace(args);
     case 'snippet.save': return store.saveSnippet(args);
     case 'snippet.delete': return store.deleteSnippet(args.id);
     case 'hostkey.delete': return store.forgetHost(args.host, args.port);
     case 'dialog.privateKey': {
-      const result = await dialog.showOpenDialog(window!, { title: '选择 SSH 私钥', properties: ['openFile'] });
+      const result = await dialog.showOpenDialog(window!, { title: '选择 SSH 私钥', defaultPath: join(app.getPath('home'), '.ssh'), properties: ['openFile', 'showHiddenFiles'] });
       return result.canceled ? null : result.filePaths[0];
     }
     case 'app.openDataFolder': { const error = await shell.openPath(dataDirectory); if (error) throw new Error(error); return; }
@@ -169,9 +270,12 @@ async function handle(method: CommandName, args: any): Promise<unknown> {
       return text;
     }
     case 'app.confirmClose': {
-      if (!closeRequest || args.requestId !== closeRequest.requestId) throw new Error('关闭请求已失效，请重新点击窗口关闭按钮。');
-      closeRequest = undefined;
-      if (args.confirm) finishClosing();
+      if (!closeRequest || args.requestId !== closeRequest.requestId || args.mode !== closeRequest.mode) throw new Error('关闭请求已失效，请重新点击窗口关闭按钮。');
+      const { mode, target } = closeRequest;
+      cancelCloseRequest();
+      if (!args.confirm || target.isDestroyed()) return;
+      if (mode === 'app') finishClosing();
+      else finishWindowClose(target);
       return;
     }
     case 'config.export': {
@@ -219,6 +323,46 @@ async function handle(method: CommandName, args: any): Promise<unknown> {
   }
 }
 
+function createWindow(): Promise<BrowserWindow> {
+  if (window && !window.isDestroyed()) return Promise.resolve(window);
+  if (windowPromise) return windowPromise;
+  windowPromise = (async () => {
+    const target = new BrowserWindow({
+      width: 1440, height: 940, minWidth: 900, minHeight: 640,
+      title: 'DockSSH · 栈桥 SSH', icon: join(__dirname, '../assets/icon.png'),
+      backgroundColor: nativeTheme.shouldUseDarkColors ? '#10141c' : '#f6f8fc',
+      show: !process.env.DOCKSSH_SMOKE,
+      ...(isMac ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 18 } } : { autoHideMenuBar: true }),
+      webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, spellcheck: false },
+    });
+    window = target;
+    target.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    target.webContents.on('will-navigate', (event, url) => { if (url !== (developmentURL ?? indexURL)) event.preventDefault(); });
+    target.webContents.session.setPermissionRequestHandler((contents, permission, callback) => callback(contents === target.webContents && permission === 'clipboard-sanitized-write'));
+    target.webContents.session.setPermissionCheckHandler((contents, permission) => contents === target.webContents && permission === 'clipboard-sanitized-write');
+    target.on('unresponsive', () => { if (window === target) rendererUnresponsive = true; });
+    target.on('responsive', () => { if (window === target) rendererUnresponsive = false; });
+    target.webContents.on('render-process-gone', () => { if (closeRequest?.target === target) cancelCloseRequest(); });
+    target.webContents.on('did-start-loading', () => { if (closeRequest?.target === target) cancelCloseRequest(); });
+    target.on('closed', () => {
+      if (closeRequest?.target === target) cancelCloseRequest();
+      if (window === target) { window = undefined; rendererUnresponsive = false; }
+    });
+    target.on('close', event => {
+      if (shutdownFinished || approvedWindowCloses.has(target)) return;
+      event.preventDefault();
+      requestClose('window', target);
+    });
+    await target.loadURL(developmentURL ?? indexURL);
+    if (process.env.DOCKSSH_SMOKE) {
+      target.showInactive();
+      target.webContents.once('did-fail-load', (_e, _code, message) => { console.error(message); app.exit(1); });
+    }
+    return target;
+  })().finally(() => { windowPromise = undefined; });
+  return windowPromise;
+}
+
 async function boot() {
   await app.whenReady();
   const wasm = app.isPackaged ? join(process.resourcesPath, 'sql-wasm.wasm') : require.resolve('sql.js/dist/sql-wasm.wasm');
@@ -227,19 +371,15 @@ async function boot() {
     encrypt(value) { if (!safeStorage.isEncryptionAvailable()) throw new Error('系统安全存储不可用，请取消记住凭据'); return safeStorage.encryptString(value).toString('base64'); },
     decrypt: value => safeStorage.decryptString(Buffer.from(value, 'base64'))
   }, wasm);
+  nativeTheme.themeSource = store.settings().theme;
+  nativeTheme.on('updated', () => {
+    if (window && !window.isDestroyed()) window.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#10141c' : '#f6f8fc');
+  });
   worker = new WorkerClient(join(__dirname, 'ssh-worker.cjs'), notify, () => {
     if (!quitting) for (const [sessionId, session] of sessions) if (session.status === 'connected' || session.status === 'connecting' || session.status === 'authenticating') notify({ type: 'session-state', sessionId, status: 'error', message: '连接服务意外停止，请重新启动应用' });
   });
-  window = new BrowserWindow({ width: 1440, height: 940, minWidth: 900, minHeight: 640, title: 'DockSSH · 栈桥 SSH', icon: join(__dirname, '../assets/icon.png'), backgroundColor: '#10141c', show: !process.env.DOCKSSH_SMOKE, autoHideMenuBar: true, webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, spellcheck: false } });
-  Menu.setApplicationMenu(null);
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  window.webContents.on('will-navigate', (event, url) => { if (url !== (developmentURL ?? indexURL)) event.preventDefault(); });
-  window.webContents.session.setPermissionRequestHandler((contents, permission, callback) => callback(contents === window?.webContents && permission === 'clipboard-sanitized-write'));
-  window.webContents.session.setPermissionCheckHandler((contents, permission) => contents === window?.webContents && permission === 'clipboard-sanitized-write');
-  window.on('unresponsive', () => { rendererUnresponsive = true; });
-  window.on('responsive', () => { rendererUnresponsive = false; });
-  window.webContents.on('render-process-gone', () => { closeRequest = undefined; });
-  window.webContents.on('did-start-loading', () => { closeRequest = undefined; });
+  Menu.setApplicationMenu(Menu.buildFromTemplate(isMac ? applicationMenu() : []));
+  if (isMac && !app.isPackaged && existsSync(join(__dirname, '../assets/icon.png'))) app.dock?.setIcon(join(__dirname, '../assets/icon.png'));
   ipcMain.handle('dockssh:command', async (event, method: unknown, raw: unknown) => {
     if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('拒绝未授权的调用');
     const expected = developmentURL ? developmentURL + '/' : indexURL;
@@ -248,26 +388,18 @@ async function boot() {
     try { return await handle(method as CommandName, validateCommand(method as CommandName, raw)); }
     catch (error) { const message = error instanceof Error ? error.message : '操作失败'; throw new Error(message.slice(0, 1500)); }
   });
-  window.on('close', event => {
-    if (shutdownFinished) return;
-    event.preventDefault();
-    if (quitting || fallbackClosePending) return;
-    const counts = closeCounts();
-    if (!closeRequest && !counts.activeConnections && !counts.pendingTransfers) { finishClosing(); return; }
-    if (window!.webContents.isCrashed() || rendererUnresponsive) { void fallbackClose().catch(() => {}); return; }
-    closeRequest ??= { type: 'app-close-requested', requestId: randomUUID(), ...counts };
-    publishCloseRequest(true);
-  });
-  await window.loadURL(developmentURL ?? indexURL);
-  if (process.env.DOCKSSH_SMOKE) {
-    window.showInactive();
-    window.webContents.once('did-fail-load', (_e, _code, message) => { console.error(message); app.exit(1); });
-  }
+  await createWindow();
 }
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', () => { if (window?.isMinimized()) window.restore(); window?.show(); window?.focus(); });
-  app.on('window-all-closed', () => app.quit());
+  app.on('second-instance', () => { if (window) presentWindow(window); else void createWindow().then(presentWindow).catch(() => {}); });
+  app.on('activate', () => { if (!window) void createWindow().catch(() => {}); });
+  app.on('before-quit', event => {
+    if (shutdownFinished) return;
+    event.preventDefault();
+    requestClose('app', window);
+  });
+  app.on('window-all-closed', () => { if (!isMac) app.quit(); });
   void boot().catch(error => { dialog.showErrorBox('DockSSH 启动失败', error instanceof Error ? error.message : String(error)); app.exit(1); });
 }
